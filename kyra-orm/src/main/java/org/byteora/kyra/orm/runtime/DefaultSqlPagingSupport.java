@@ -21,22 +21,37 @@ public class DefaultSqlPagingSupport implements SqlPagingSupport {
                             Paging paging, Type elementType) {
         int current = paging == null || paging.getCurrent() == null || paging.getCurrent() < 1 ? 1 : paging.getCurrent();
         int size = paging == null || paging.getSize() == null || paging.getSize() < 1 ? 10 : paging.getSize();
-        long total = count(sqlExecutor, context, sql, args);
+        SqlRequest finalRequest = sqlExecutor.intercept(context, new SqlRequest(sql, args));
+        SqlExecutionContext executionContext = withoutInterceptors(context);
+        long total = executeCount(sqlExecutor, finalRequest.sql(), finalRequest.args());
         if (total == 0L) {
             return new Page<>(current, size, 0L, List.of());
         }
         long offset = (current - 1L) * size;
-        SqlRequest pageRequest = buildPageRequest(sqlExecutor, sql, args, size, offset);
-        List<T> records = sqlExecutor.selectList(pageRequest.sql(), pageRequest.args(), context, elementType);
+        SqlRequest pageRequest = buildPageRequest(
+                sqlExecutor,
+                finalRequest.sql(),
+                finalRequest.args(),
+                size,
+                offset
+        );
+        List<T> records = sqlExecutor.selectList(
+                pageRequest.sql(),
+                pageRequest.args(),
+                executionContext,
+                elementType
+        );
         return new Page<>(current, size, total, records);
     }
 
     @Override
     public long count(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args) {
-        if (context != null && context.getCountRequest() != null) {
-            return executeCountRequest(sqlExecutor, context.getCountRequest());
-        }
-        return executeCount(sqlExecutor, sql, args);
+        SqlRequest finalRequest = sqlExecutor.intercept(context, new SqlRequest(sql, args));
+        return executeCount(sqlExecutor, finalRequest.sql(), finalRequest.args());
+    }
+
+    private SqlExecutionContext withoutInterceptors(SqlExecutionContext context) {
+        return context == null ? null : context.withoutInterceptors();
     }
 
     long executeCountRequest(SqlExecutor sqlExecutor, SqlRequest countRequest) {

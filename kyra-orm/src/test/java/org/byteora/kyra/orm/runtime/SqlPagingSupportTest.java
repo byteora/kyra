@@ -1,6 +1,14 @@
 package org.byteora.kyra.orm.runtime;
 
+import org.byteora.kyra.orm.query.Page;
+import org.byteora.kyra.orm.query.Paging;
+import org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor;
+import org.byteora.kyra.orm.xml.SqlCommandType;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -77,6 +85,47 @@ class SqlPagingSupportTest {
                 "select count(*) from (select distinct name from user order by case when name = ? then 0 else 1 end) _count",
                 pagingSupport.buildCountRequest(dbTypeExecutor(DbType.MYSQL), sql, new Object[]{"a"}).sql()
         );
+    }
+
+    @Test
+    void pageShouldDeriveCountAndPageQueriesFromInterceptedSql() throws Exception {
+        JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:paging-interceptor;DB_CLOSE_DELAY=-1");
+        try (var connection = dataSource.getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute("drop table if exists users");
+            statement.execute("create table users(id bigint primary key, tenant_id bigint)");
+            statement.execute("insert into users values (1, 10), (2, 10), (3, 20)");
+        }
+
+        DefaultSqlExecutor executor = new DefaultSqlExecutor(dataSource);
+        executor.setDbType(DbType.H2);
+        AtomicInteger interceptions = new AtomicInteger();
+        executor.addInterceptor((context, request) -> {
+            interceptions.incrementAndGet();
+            Object[] originalArgs = request.args() == null ? new Object[0] : request.args();
+            Object[] finalArgs = Arrays.copyOf(originalArgs, originalArgs.length + 1);
+            finalArgs[originalArgs.length] = 10L;
+            return new SqlRequest(request.sql() + " where tenant_id = ?", finalArgs);
+        });
+        SqlExecutionContext context = SqlExecutionContext.builder(SqlCommandType.SELECT)
+                .sqlExecutor(executor)
+                // This pre-rendered request intentionally lacks the interceptor condition.
+                .countRequest(new SqlRequest("select count(*) from users", new Object[0]))
+                .build();
+
+        Page<Long> page = pagingSupport.page(
+                executor,
+                context,
+                "select id from users",
+                new Object[0],
+                Paging.of(1, 10),
+                Long.class
+        );
+
+        assertEquals(2L, page.total());
+        assertEquals(java.util.List.of(1L, 2L), page.records());
+        assertEquals(1, interceptions.get());
     }
 
     private static SqlExecutor dbTypeExecutor(DbType dbType) {

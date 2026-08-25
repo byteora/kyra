@@ -62,5 +62,16 @@ public interface SqlExecutor {
 
     SqlGenerator getSqlGenerator();
 
+    /**
+     * Applies configured interceptors and returns the final SQL request.
+     *
+     * <p>Paging support uses this hook before deriving count and page SQL so both queries are based
+     * on interceptor-modified SQL. Executors without interceptor support may keep the default
+     * identity implementation.</p>
+     */
+    default SqlRequest intercept(SqlExecutionContext context, SqlRequest request) {
+        return request;
+    }
+
     <T> List<T> executeQuery(String sql, Object[] args, RowMapper<T> rowMapper);
 }

@@ -127,7 +127,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Type elementType) {
-        SqlRequest request = applyInterceptors(context, new SqlRequest(sql, args));
+        SqlRequest request = intercept(context, new SqlRequest(sql, args));
         return executeQuery(request.sql(), request.args(), context, createRowMapper(elementType));
     }
 
@@ -181,7 +181,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public int update(String sql, Object[] args, SqlExecutionContext context) {
-        SqlRequest request = applyInterceptors(context, new SqlRequest(sql, args));
+        SqlRequest request = intercept(context, new SqlRequest(sql, args));
         Object[] requestArgs = request.args();
         try (var connection = openConnection()) {
             try (PreparedStatement statement = connection.prepareStatement(request.sql())) {
@@ -202,7 +202,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
     }
 
     public <T> T updateAndReturnGeneratedKey(String sql, Object[] args, SqlExecutionContext context, Class<T> resultType) {
-        SqlRequest request = applyInterceptors(context, new SqlRequest(sql, args));
+        SqlRequest request = intercept(context, new SqlRequest(sql, args));
         Object[] requestArgs = request.args();
         try (var connection = openConnection()) {
             try (PreparedStatement statement = connection.prepareStatement(request.sql(), Statement.RETURN_GENERATED_KEYS)) {
@@ -235,7 +235,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
         if (batchArgs == null || batchArgs.isEmpty()) {
             return new int[0];
         }
-        SqlRequest request = applyInterceptors(context, new SqlRequest(sql, new Object[0]));
+        SqlRequest request = intercept(context, new SqlRequest(sql, new Object[0]));
         try (var connection = openConnection()) {
             try (PreparedStatement statement = connection.prepareStatement(request.sql())) {
                 for (Object[] args : batchArgs) {
@@ -446,7 +446,8 @@ public class DefaultSqlExecutor implements SqlExecutor {
         return row;
     }
 
-    private SqlRequest applyInterceptors(SqlExecutionContext context, SqlRequest originalRequest) {
+    @Override
+    public SqlRequest intercept(SqlExecutionContext context, SqlRequest originalRequest) {
         if (interceptors.isEmpty()) {
             return originalRequest;
         }
