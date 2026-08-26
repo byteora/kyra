@@ -88,6 +88,28 @@ class SqlPagingSupportTest {
     }
 
     @Test
+    void buildCountRequestShouldRemoveParameterizedSelectColumnsAndTheirArguments() {
+        String sql = """
+                select case when member_account is null or member_account = ? then account else member_account end as member_account
+                from member_transfer
+                where operator_id = ?
+                order by created_at desc
+                """;
+
+        SqlRequest request = pagingSupport.buildCountRequest(
+                dbTypeExecutor(DbType.MYSQL),
+                sql,
+                new Object[]{"", "operator-1"}
+        );
+
+        assertEquals(
+                "select count(*) from member_transfer where operator_id = ?",
+                request.sql()
+        );
+        assertArrayEquals(new Object[]{"operator-1"}, request.args());
+    }
+
+    @Test
     void pageShouldDeriveCountAndPageQueriesFromInterceptedSql() throws Exception {
         JdbcDataSource dataSource = new JdbcDataSource();
         dataSource.setURL("jdbc:h2:mem:paging-interceptor;DB_CLOSE_DELAY=-1");

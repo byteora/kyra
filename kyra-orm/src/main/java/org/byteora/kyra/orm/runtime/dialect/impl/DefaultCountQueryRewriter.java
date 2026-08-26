@@ -29,7 +29,12 @@ public final class DefaultCountQueryRewriter implements CountQueryRewriter {
                 topLevelKeywordIndex(normalized, " offset ")
         );
         String fromClause = cutIndex < 0 ? normalized.substring(fromIndex) : normalized.substring(fromIndex, cutIndex);
-        return new SqlRequest("select count(*)" + fromClause, trimArgsForCount("select count(*)" + fromClause, args));
+        String countSql = "select count(*)" + fromClause;
+        Object[] countArgs = sliceArgsForDirectCount(normalized, fromIndex, countSql, args);
+        if (countArgs == null) {
+            return wrapSubqueryCount(new SqlRequest(stripTrailingOrderBy(normalized), args));
+        }
+        return new SqlRequest(countSql, countArgs);
     }
 
     private static SqlRequest wrapSubqueryCount(SqlRequest query) {
@@ -104,15 +109,16 @@ public final class DefaultCountQueryRewriter implements CountQueryRewriter {
         return sql == null ? "" : sql.trim().replaceAll("\\s+", " ");
     }
 
-    private static Object[] trimArgsForCount(String countSql, Object[] args) {
+    private static Object[] sliceArgsForDirectCount(String sql, int fromIndex, String countSql, Object[] args) {
         Object[] source = args == null ? new Object[0] : args;
-        int expectedArgs = placeholderCount(countSql);
-        if (expectedArgs >= source.length) {
-            return source;
+        int projectionArgs = placeholderCount(sql.substring(0, fromIndex));
+        int countArgs = placeholderCount(countSql);
+        if (projectionArgs > source.length || projectionArgs + countArgs > source.length) {
+            return null;
         }
-        Object[] trimmed = new Object[expectedArgs];
-        System.arraycopy(source, 0, trimmed, 0, expectedArgs);
-        return trimmed;
+        Object[] sliced = new Object[countArgs];
+        System.arraycopy(source, projectionArgs, sliced, 0, countArgs);
+        return sliced;
     }
 
     private static int placeholderCount(String sql) {

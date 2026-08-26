@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "org.byteora"
-version = "1.1.1"
+version = "1.1.2"
 
 allprojects {
     description = when (name) {
