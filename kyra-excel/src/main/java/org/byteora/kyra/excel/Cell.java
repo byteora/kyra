@@ -218,6 +218,18 @@ public final class Cell {
         }
     }
 
+    Object value() {
+        return value;
+    }
+
+    String formula() {
+        return formula;
+    }
+
+    CellStyle cellStyle() {
+        return style == null ? CellStyle.DEFAULT : style;
+    }
+
     private CellStyle.Builder styleBuilder() {
         return style == null ? CellStyle.builder() : style.toBuilder();
     }

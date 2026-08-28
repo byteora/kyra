@@ -13,7 +13,7 @@
 - **类型安全 Wrapper DSL** —— 流式条件、join、分组、别名与分页。
 - **通用 CRUD** —— `BaseMapper` 与注入或显式创建的 `DSLContext` 覆盖日常操作，无需手写 SQL。
 - **无反射 JSON** —— `kyra-json` 通过生成的 `Reflector` 做 databind，底层只用 Jackson core 处理 token。
-- **零依赖 Excel** —— `kyra-excel` 以流式 API 读写 `.xlsx`，不引入任何第三方依赖。
+- **零依赖 Excel** —— `kyra-excel` 以链式 API 读写 `.xlsx`，并支持低内存流式导出，不引入任何第三方依赖。
 - **框架集成** —— Spring Boot 与 Quarkus 自动配置。
 - **可插拔 SQL 方言** —— 内置 MySQL、MariaDB、PostgreSQL、SQLite、Oracle、SQL Server、H2。
 
@@ -509,7 +509,7 @@ dsl.deleteById(User.class, 1L);
 
 ## Excel
 
-`kyra-excel` 是一个零依赖的 `.xlsx` 读写引擎，仅依赖 JDK，提供流式可链式调用的 API。
+`kyra-excel` 是一个零依赖的 `.xlsx` 读写引擎，仅依赖 JDK，提供可链式调用的 API 和低内存流式写入。
 
 ### 依赖
 
@@ -549,6 +549,31 @@ sheet.row()
 sheet.merge("A1:B1");
 workbook.save(Path.of("report.xlsx"));
 ```
+
+### 大数据流式写入
+
+大数据报表使用 `KyraExcel.stream(...)`。行数据按 256 KB 有界批次写入 xlsx ZIP，底层再使用 64 KB 输出缓冲，工作表数据不会随总行数累计在内存中：
+
+```java
+try (StreamingExcelWorkbook workbook = KyraExcel.stream(Path.of("large-report.xlsx"))) {
+    StreamingExcelSheet sheet = workbook.sheet("Report")
+            .width("A", 12)
+            .width("B", 24);
+
+    sheet.row().cell(
+            Cell.text("Id").style(Style.bold()),
+            Cell.text("Name").style(Style.bold()));
+
+    while (source.hasNext()) {
+        ReportRow item = source.next();
+        sheet.row(
+                Cell.number(item.id()),
+                Cell.text(item.name()));
+    }
+}
+```
+
+流式工作表只能向前写入：工作表必须依次创建，列宽需在第一行之前配置；开始下一行后，上一行不可再修改。样式、列宽、行高、跳列、公式和合并区域均受支持。内存主要取决于当前行、有界写入批次、样式和合并区域数量，而不是总行数。批次按字节而非行数或时间触发，避免行大小差异和频繁 `flush()`。`KyraExcel.stream(outputStream)` 可直接写入 HTTP 响应流。
 
 ### 读取工作簿
 

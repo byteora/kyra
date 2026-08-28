@@ -76,7 +76,7 @@ public final class ExcelWorkbook {
         sheets.add(sheet);
     }
 
-    private static String validateSheetName(String name) {
+    static String validateSheetName(String name) {
         Objects.requireNonNull(name, "name");
         String value = name.trim();
         if (value.isEmpty()) {

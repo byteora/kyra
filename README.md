@@ -508,7 +508,7 @@ dsl.deleteById(User.class, 1L);
 
 ## Excel
 
-`kyra-excel` is a dependency-free engine for reading and writing `.xlsx` workbooks. It has no third-party dependencies (only the JDK) and exposes a fluent, chainable API.
+`kyra-excel` is a dependency-free engine for reading and writing `.xlsx` workbooks. It has no third-party dependencies (only the JDK) and exposes a fluent API with low-memory streaming writes.
 
 ### Dependencies
 
@@ -548,6 +548,31 @@ sheet.row()
 sheet.merge("A1:B1");
 workbook.save(Path.of("report.xlsx"));
 ```
+
+### Streaming Large Exports
+
+Use `KyraExcel.stream(...)` for large reports. Rows are written to the xlsx ZIP in bounded 256 KB batches backed by a 64 KB output buffer, so worksheet data does not accumulate with the total row count:
+
+```java
+try (StreamingExcelWorkbook workbook = KyraExcel.stream(Path.of("large-report.xlsx"))) {
+    StreamingExcelSheet sheet = workbook.sheet("Report")
+            .width("A", 12)
+            .width("B", 24);
+
+    sheet.row().cell(
+            Cell.text("Id").style(Style.bold()),
+            Cell.text("Name").style(Style.bold()));
+
+    while (source.hasNext()) {
+        ReportRow item = source.next();
+        sheet.row(
+                Cell.number(item.id()),
+                Cell.text(item.name()));
+    }
+}
+```
+
+Streaming sheets are forward-only: create sheets sequentially, configure column widths before the first row, and do not modify a row after starting the next one. Styles, widths, row heights, skipped columns, formulas, and merged regions are supported. Memory usage depends primarily on the current row, bounded write batch, styles, and merged regions rather than total row count. Batches are triggered by byte size rather than row count or time, avoiding row-size variance and frequent `flush()` calls. Use `KyraExcel.stream(outputStream)` to write directly to an HTTP response.
 
 ### Reading a Workbook
 

@@ -19,13 +19,14 @@ final class XlsxWriter {
     }
 
     static void write(ExcelWorkbook workbook, OutputStream outputStream) throws IOException {
+        List<String> sheetNames = workbook.sheets().stream().map(ExcelSheet::name).toList();
         try (ZipOutputStream zip = new ZipOutputStream(outputStream, StandardCharsets.UTF_8)) {
-            put(zip, "[Content_Types].xml", contentTypes(workbook));
+            put(zip, "[Content_Types].xml", contentTypes(sheetNames.size()));
             put(zip, "_rels/.rels", packageRelationships());
             put(zip, "docProps/core.xml", coreProperties());
-            put(zip, "docProps/app.xml", appProperties(workbook));
-            put(zip, "xl/workbook.xml", workbookXml(workbook));
-            put(zip, "xl/_rels/workbook.xml.rels", workbookRelationships(workbook));
+            put(zip, "docProps/app.xml", appProperties(sheetNames));
+            put(zip, "xl/workbook.xml", workbookXml(sheetNames));
+            put(zip, "xl/_rels/workbook.xml.rels", workbookRelationships(sheetNames.size()));
             put(zip, "xl/styles.xml", stylesXml(workbook.styles()));
             for (int i = 0; i < workbook.sheets().size(); i++) {
                 put(zip, "xl/worksheets/sheet" + (i + 1) + ".xml", sheetXml(workbook.sheets().get(i)));
@@ -33,13 +34,13 @@ final class XlsxWriter {
         }
     }
 
-    private static void put(ZipOutputStream zip, String name, String content) throws IOException {
+    static void put(ZipOutputStream zip, String name, String content) throws IOException {
         zip.putNextEntry(new ZipEntry(name));
         zip.write(content.getBytes(StandardCharsets.UTF_8));
         zip.closeEntry();
     }
 
-    private static String contentTypes(ExcelWorkbook workbook) {
+    static String contentTypes(int sheetCount) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
                 .append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
@@ -48,7 +49,7 @@ final class XlsxWriter {
                 .append("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>")
                 .append("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
                 .append("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
-        for (int i = 0; i < workbook.sheets().size(); i++) {
+        for (int i = 0; i < sheetCount; i++) {
             xml.append("<Override PartName=\"/xl/worksheets/sheet")
                     .append(i + 1)
                     .append(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>");
@@ -56,7 +57,7 @@ final class XlsxWriter {
         return xml.append("</Types>").toString();
     }
 
-    private static String packageRelationships() {
+    static String packageRelationships() {
         return xmlHeader()
                 + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
                 + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
@@ -65,7 +66,7 @@ final class XlsxWriter {
                 + "</Relationships>";
     }
 
-    private static String coreProperties() {
+    static String coreProperties() {
         String now = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString();
         return xmlHeader()
                 + "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
@@ -80,11 +81,11 @@ final class XlsxWriter {
                 + "</cp:coreProperties>";
     }
 
-    private static String appProperties(ExcelWorkbook workbook) {
+    static String appProperties(List<String> sheetNames) {
         StringBuilder titles = new StringBuilder();
-        for (ExcelSheet sheet : workbook.sheets()) {
+        for (String sheetName : sheetNames) {
             titles.append("<vt:lpstr>")
-                    .append(XmlSupport.escape(sheet.name()))
+                    .append(XmlSupport.escape(sheetName))
                     .append("</vt:lpstr>");
         }
         return xmlHeader()
@@ -95,9 +96,9 @@ final class XlsxWriter {
                 + "<ScaleCrop>false</ScaleCrop>"
                 + "<HeadingPairs><vt:vector size=\"2\" baseType=\"variant\">"
                 + "<vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant>"
-                + "<vt:variant><vt:i4>" + workbook.sheets().size() + "</vt:i4></vt:variant>"
+                + "<vt:variant><vt:i4>" + sheetNames.size() + "</vt:i4></vt:variant>"
                 + "</vt:vector></HeadingPairs>"
-                + "<TitlesOfParts><vt:vector size=\"" + workbook.sheets().size() + "\" baseType=\"lpstr\">"
+                + "<TitlesOfParts><vt:vector size=\"" + sheetNames.size() + "\" baseType=\"lpstr\">"
                 + titles
                 + "</vt:vector></TitlesOfParts>"
                 + "<LinksUpToDate>false</LinksUpToDate>"
@@ -107,15 +108,15 @@ final class XlsxWriter {
                 + "</Properties>";
     }
 
-    private static String workbookXml(ExcelWorkbook workbook) {
+    static String workbookXml(List<String> sheetNames) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ")
                 .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
                 .append("<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"12000\" windowHeight=\"7200\"/></bookViews>")
                 .append("<sheets>");
-        for (int i = 0; i < workbook.sheets().size(); i++) {
+        for (int i = 0; i < sheetNames.size(); i++) {
             xml.append("<sheet name=\"")
-                    .append(XmlSupport.escape(workbook.sheets().get(i).name()))
+                    .append(XmlSupport.escape(sheetNames.get(i)))
                     .append("\" sheetId=\"")
                     .append(i + 1)
                     .append("\" r:id=\"rId")
@@ -125,11 +126,11 @@ final class XlsxWriter {
         return xml.append("</sheets><calcPr calcId=\"0\" fullCalcOnLoad=\"1\"/></workbook>").toString();
     }
 
-    private static String workbookRelationships(ExcelWorkbook workbook) {
+    static String workbookRelationships(int sheetCount) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
         int relationshipId = 1;
-        for (int i = 0; i < workbook.sheets().size(); i++) {
+        for (int i = 0; i < sheetCount; i++) {
             xml.append("<Relationship Id=\"rId")
                     .append(relationshipId++)
                     .append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet")
@@ -321,7 +322,7 @@ final class XlsxWriter {
         return null;
     }
 
-    private static String formatNumber(Number number) {
+    static String formatNumber(Number number) {
         double value = number.doubleValue();
         if (value == Math.rint(value)) {
             return Long.toString((long) value);
@@ -329,14 +330,14 @@ final class XlsxWriter {
         return number.toString();
     }
 
-    private static String formatDouble(double value) {
+    static String formatDouble(double value) {
         if (value == Math.rint(value)) {
             return Long.toString((long) value);
         }
         return Double.toString(value);
     }
 
-    private static String stylesXml(List<CellStyle> styles) {
+    static String stylesXml(List<CellStyle> styles) {
         StyleTable table = StyleTable.from(styles);
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
@@ -428,7 +429,7 @@ final class XlsxWriter {
                 .toString();
     }
 
-    private static String xmlHeader() {
+    static String xmlHeader() {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
     }
 

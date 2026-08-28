@@ -1,5 +1,8 @@
 package org.byteora.kyra.excel;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -11,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KyraExcelTest {
@@ -261,5 +265,93 @@ class KyraExcelTest {
         assertEquals("header", loadedSheet.cell("A1").value());
         assertEquals("first", loadedSheet.cell("A2").value());
         assertEquals("second", loadedSheet.cell("A3").value());
+    }
+
+    @Test
+    void shouldWriteLargeWorkbookOneRowAtATime() throws Exception {
+        Path output = tempDir.resolve("streaming.xlsx");
+        StreamingSheetRow firstRow;
+        try (StreamingExcelWorkbook workbook = KyraExcel.stream(output)) {
+            StreamingExcelSheet sheet = workbook.sheet("Report")
+                    .width("A", 12)
+                    .width("B", 24);
+            firstRow = sheet.row()
+                    .height(24)
+                    .cell(
+                            Cell.text("Id").style(Style.bold()),
+                            Cell.text("Name").style(Style.bold())
+                    );
+            for (int i = 1; i <= 10_000; i++) {
+                sheet.row(Cell.number(i), Cell.text("row-" + i));
+            }
+            sheet.merge("A10002:B10002");
+            sheet.row().cell(Cell.text("Finished"));
+
+            assertThrows(IllegalStateException.class, () -> firstRow.cell(Cell.text("late")));
+        }
+
+        ExcelWorkbook loaded = KyraExcel.open(output);
+        ExcelSheet sheet = loaded.sheet("Report");
+        assertEquals("Id", sheet.cell("A1").value());
+        assertEquals(1, ((Number) sheet.cell("A2").value()).intValue());
+        assertEquals("row-10000", sheet.cell("B10001").value());
+        assertEquals("Finished", sheet.cell("A10002").value());
+        assertEquals("A10002:B10002", sheet.mergedRegions().getFirst().reference());
+        assertTrue(sheet.cell("A1").style().font().bold());
+    }
+
+    @Test
+    void shouldWriteMultipleStreamingSheets() throws Exception {
+        Path output = tempDir.resolve("streaming-sheets.xlsx");
+        try (StreamingExcelWorkbook workbook = KyraExcel.stream(output)) {
+            workbook.sheet("First").row(Cell.text("one"));
+            StreamingExcelSheet second = workbook.sheet("Second");
+            second.row().skip().cell(Cell.formula("=1+1", 2));
+        }
+
+        ExcelWorkbook loaded = KyraExcel.open(output);
+        assertEquals(2, loaded.sheets().size());
+        assertEquals("one", loaded.sheet("First").cell("A1").value());
+        assertEquals("1+1", loaded.sheet("Second").cell("B1").formula().orElseThrow());
+        assertEquals(2, ((Number) loaded.sheet("Second").cell("B1").value()).intValue());
+    }
+
+    @Test
+    void shouldBatchStreamingWritesToTheUnderlyingOutput() throws Exception {
+        CountingOutputStream output = new CountingOutputStream();
+        try (StreamingExcelWorkbook workbook = KyraExcel.stream(output)) {
+            StreamingExcelSheet sheet = workbook.sheet("Report");
+            for (int i = 0; i < 10_000; i++) {
+                sheet.row(
+                        Cell.number(i),
+                        Cell.text("row-" + i + "-abcdefghijklmnopqrstuvwxyz")
+                );
+            }
+        }
+
+        assertTrue(output.writeCalls < 100);
+        ExcelWorkbook loaded = KyraExcel.read(new ByteArrayInputStream(output.bytes()));
+        assertEquals("row-9999-abcdefghijklmnopqrstuvwxyz", loaded.sheet("Report").cell("B10000").value());
+    }
+
+    private static final class CountingOutputStream extends OutputStream {
+        private final ByteArrayOutputStream delegate = new ByteArrayOutputStream();
+        private int writeCalls;
+
+        @Override
+        public void write(int value) {
+            writeCalls++;
+            delegate.write(value);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) {
+            writeCalls++;
+            delegate.write(bytes, offset, length);
+        }
+
+        byte[] bytes() {
+            return delegate.toByteArray();
+        }
     }
 }
