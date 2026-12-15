@@ -116,6 +116,7 @@ final class ReflectorIndexStore {
         boolean isValid(String typeName, String reflectorTypeName);
     }
 
-    record ReflectorRegistration(String typeName, String reflectorTypeName) {
+    record ReflectorRegistration(String typeName, String reflectorTypeName)
+            implements ReflectorInstallerGenerator.Registration {
     }
 }

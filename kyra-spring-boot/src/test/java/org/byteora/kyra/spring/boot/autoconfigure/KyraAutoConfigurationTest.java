@@ -23,6 +23,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -94,13 +95,15 @@ public class KyraAutoConfigurationTest {
                     SqlExecutor sqlExecutor = context.getBean(SqlExecutor.class);
                     DSLContext dsl = context.getBean(DSLContext.class);
 
-                    try {
-                        template.executeWithoutResult(status -> {
-                            sqlExecutor.update("insert into tx_demo(id, name) values(?, ?)", new Object[]{1L, "demo"});
-                            throw new RuntimeException("rollback");
-                        });
-                    } catch (RuntimeException ignored) {
-                    }
+                    var managed = assertInstanceOf(SpringTransactionSqlExecutor.class, sqlExecutor);
+                    template.executeWithoutResult(status -> {
+                        assertThrows(UnsupportedOperationException.class, () -> managed.inTransaction(() -> 1));
+                        assertEquals(2, sqlExecutor.executeOrderedBatch(List.of(
+                                new SqlRequest("insert into tx_demo(id, name) values(?, ?)", new Object[]{1L, "demo"}),
+                                new SqlRequest("update tx_demo set name=? where id=?", new Object[]{"changed", 1L}))));
+                        assertEquals("changed", sqlExecutor.selectOne("select name from tx_demo", null, String.class));
+                        status.setRollbackOnly();
+                    });
 
                     TxRow row = dsl.from(TxRowTable.TX_DEMO)
                             .where(TxRowTable.TX_DEMO.id.eq(1L))

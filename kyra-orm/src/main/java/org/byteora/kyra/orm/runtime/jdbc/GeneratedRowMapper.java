@@ -2,23 +2,29 @@ package org.byteora.kyra.orm.runtime.jdbc;
 
 import org.byteora.kyra.core.runtime.FieldInfo;
 import org.byteora.kyra.core.runtime.Reflector;
+import org.byteora.kyra.core.runtime.ReflectorRegistry;
 import org.byteora.kyra.core.runtime.ParameterInfo;
+import org.byteora.kyra.core.runtime.RuntimeTypes;
 import org.byteora.kyra.orm.runtime.RowMapper;
 import org.byteora.kyra.orm.runtime.SqlExecutorException;
 import org.byteora.kyra.orm.runtime.TypeConverter;
 
+import java.lang.ref.WeakReference;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.WeakHashMap;
 
 /**
  * Reflective {@link RowMapper} backed by a {@link Reflector}.
@@ -38,7 +44,40 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     private enum Strategy { SETTERS_ONLY, CONSTRUCTOR_ONLY, CONSTRUCTOR_WITH_SETTERS }
 
     private static final int[] NO_SLOTS = new int[0];
-    private static final Map<MappingCacheKey, MappingPlan> MAPPING_PLANS = new ConcurrentHashMap<>();
+    private static final ClassValue<PlanCache> MAPPING_PLANS = new ClassValue<>() {
+        @Override
+        protected PlanCache computeValue(Class<?> type) {
+            return new PlanCache();
+        }
+    };
+
+    // The common case is a single lock-free lookup. A generic argument can come from
+    // a shorter-lived class loader than its container, so neither its Type nor the
+    // specialized plan (which contains the resolved classes) may be held strongly.
+    private static final class PlanCache {
+        private volatile MappingPlan raw;
+        private WeakHashMap<Type, WeakReference<MappingPlan>> specialized;
+
+        MappingPlan resolve(Class<?> type, Type genericType, Reflector<?> reflector) {
+            MappingPlan cached = genericType == type ? raw : lookup(genericType);
+            if (cached != null && cached.owner().refersTo(reflector)) return cached;
+            // Reflectors may invoke user code; never call them under the cache lock.
+            MappingPlan built = buildMappingPlan(type, genericType, reflector);
+            if (genericType == type) raw = built;
+            else store(genericType, built);
+            return built;
+        }
+
+        private synchronized MappingPlan lookup(Type type) {
+            var reference = specialized == null ? null : specialized.get(type);
+            return reference == null ? null : reference.get();
+        }
+
+        private synchronized void store(Type type, MappingPlan plan) {
+            if (specialized == null) specialized = new WeakHashMap<>();
+            specialized.put(type, new WeakReference<>(plan));
+        }
+    }
 
     private final Reflector<T> reflector;
     private final TypeConverter typeConverter;
@@ -46,7 +85,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     private final Object[] constructorBuffer; // reused across rows (null if no constructor)
     private final Object[] setterBuffer;      // reused across rows (null if no mixed setters)
 
-    private volatile ColumnPlan plan;
+    private ColumnPlan plan;
 
     public GeneratedRowMapper(Class<T> type, Reflector<T> reflector, TypeConverter typeConverter) {
         this(type, type, reflector, typeConverter);
@@ -58,15 +97,14 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         this.reflector = Objects.requireNonNull(reflector, "reflector");
         this.typeConverter = Objects.requireNonNull(typeConverter, "typeConverter");
 
-        MappingCacheKey cacheKey = new MappingCacheKey(effectiveType, reflector.getClass());
-        this.mapping = MAPPING_PLANS.computeIfAbsent(cacheKey, ignored -> buildMappingPlan(type, effectiveType, reflector));
+        this.mapping = MAPPING_PLANS.get(type).resolve(type, effectiveType, reflector);
         this.constructorBuffer = mapping.usesConstructor() ? new Object[mapping.constructorDefaults.length] : null;
         this.setterBuffer = mapping.strategy == Strategy.CONSTRUCTOR_WITH_SETTERS ? new Object[mapping.setterFieldIndex.length] : null;
     }
 
     private static MappingPlan buildMappingPlan(Class<?> type, Type genericType, Reflector<?> reflector) {
         ParameterInfo[] constructorParams = resolveConstructorParams(reflector, type);
-        Map<String, Type> typeVariables = resolveTypeVariables(type, genericType);
+        Map<TypeVariable<?>, Class<?>> typeVariables = resolveTypeVariables(type, genericType);
         Object[] constructorDefaults = buildConstructorDefaults(constructorParams, typeVariables);
 
         FieldBinding[] bindings = buildFieldBindings(reflector, constructorParams, type.isRecord(), typeVariables);
@@ -78,7 +116,8 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         boolean useConstructor = constructorParams.length > 0;
         boolean hasSetters = setterCount > 0;
         Strategy strategy = selectStrategy(useConstructor, hasSetters);
-        return new MappingPlan(strategy, fieldByKey, setterFieldIndex, constructorDefaults);
+        return new MappingPlan(new WeakReference<>(reflector), strategy, fieldByKey, bindings.length,
+                setterFieldIndex, constructorDefaults);
     }
 
     @Override
@@ -158,6 +197,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         int columnCount = metaData.getColumnCount();
         ColumnBinding[] mapped = new ColumnBinding[columnCount];
         int[] setterSlots = new int[columnCount];
+        String[] claimedFields = new String[mapping.fieldCount];
         int mappedCount = 0;
         int setterCount = 0;
 
@@ -167,6 +207,12 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
             if (binding == null) {
                 continue;
             }
+            String previousLabel = claimedFields[binding.fieldIndex];
+            if (previousLabel != null) {
+                throw new SqlExecutorException("Ambiguous columns '" + previousLabel + "' and '" + columnLabel
+                        + "' for field " + binding.fieldName);
+            }
+            claimedFields[binding.fieldIndex] = columnLabel;
             mapped[mappedCount++] = new ColumnBinding(columnIndex, columnLabel, binding);
             if (binding.setterSlot >= 0) {
                 setterSlots[setterCount++] = binding.setterSlot;
@@ -206,10 +252,10 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         return params == null ? new ParameterInfo[0] : params;
     }
 
-    private static Object[] buildConstructorDefaults(ParameterInfo[] params, Map<String, Type> typeVariables) {
+    private static Object[] buildConstructorDefaults(ParameterInfo[] params, Map<TypeVariable<?>, Class<?>> typeVariables) {
         Object[] defaults = new Object[params.length];
         for (int i = 0; i < params.length; i++) {
-            defaults[i] = primitiveDefault(resolveRawType(resolveType(params[i].type(), typeVariables)));
+            defaults[i] = TypeConverter.defaultValue(resolveTargetType(params[i].type(), typeVariables, null));
         }
         return defaults;
     }
@@ -217,7 +263,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     private static FieldBinding[] buildFieldBindings(Reflector<?> reflector,
                                                      ParameterInfo[] constructorParams,
                                                      boolean isRecord,
-                                                     Map<String, Type> typeVariables) {
+                                                     Map<TypeVariable<?>, Class<?>> typeVariables) {
         String[] fieldNames = reflector.getFields();
         FieldBinding[] bindings = new FieldBinding[fieldNames.length];
         int setterSlot = 0;
@@ -227,8 +273,10 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
             if (fieldInfo == null) {
                 throw new SqlExecutorException("Missing field metadata for property: " + fieldName);
             }
-            Class<?> targetType = resolveTargetType(fieldInfo.type(), typeVariables);
             int argIndex = indexOfParam(constructorParams, fieldName);
+            Class<?> targetType = argIndex >= 0
+                    ? resolveTargetType(constructorParams[argIndex].type(), typeVariables, null)
+                    : resolveTargetType(fieldInfo.type(), typeVariables, fieldName);
             int slot = (argIndex < 0 && !isRecord) ? setterSlot++ : -1;
             bindings[i] = new FieldBinding(i, fieldName, targetType, argIndex, slot);
         }
@@ -245,18 +293,26 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         Map<String, FieldBinding> index = new HashMap<>(bindings.length * 4);
         for (FieldBinding binding : bindings) {
             String name = binding.fieldName;
-            index.put(name, binding);
-            index.putIfAbsent(name.toLowerCase(Locale.ROOT), binding);
-            index.putIfAbsent(camelToSnake(name), binding);
+            claim(index, name, binding);
+            claim(index, name.toLowerCase(Locale.ROOT), binding);
+            claim(index, camelToSnake(name), binding);
 
             FieldInfo fieldInfo = reflector.getField(binding.fieldIndex);
             String alias = fieldInfo == null ? null : fieldInfo.alias();
             if (alias != null && !alias.isBlank()) {
-                index.put(alias, binding);
-                index.putIfAbsent(alias.toLowerCase(Locale.ROOT), binding);
+                claim(index, alias, binding);
+                claim(index, alias.toLowerCase(Locale.ROOT), binding);
             }
         }
         return Map.copyOf(index);
+    }
+
+    private static void claim(Map<String, FieldBinding> index, String key, FieldBinding binding) {
+        FieldBinding previous = index.putIfAbsent(key, binding);
+        if (previous != null && previous != binding) {
+            throw new SqlExecutorException("Ambiguous column '" + key + "' for " + previous.fieldName
+                    + " and " + binding.fieldName);
+        }
     }
 
     private static int countSetterSlots(FieldBinding[] bindings) {
@@ -291,84 +347,65 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
 
     // ==================== type helpers ====================
 
-    private static Class<?> resolveTargetType(Type type, Map<String, Type> typeVariables) {
-        Class<?> rawType = resolveRawType(resolveType(type, typeVariables));
-        return rawType == null ? null : wrapPrimitive(rawType);
-    }
-
-    private static Type resolveType(Type type, Map<String, Type> typeVariables) {
-        if (type instanceof TypeVariable<?> typeVariable) {
-            Type resolved = typeVariables.get(typeVariable.getName());
-            if (resolved != null) {
-                return resolved;
+    private static Map<TypeVariable<?>, Class<?>> resolveTypeVariables(Class<?> rawType, Type genericType) {
+        // Resolve each parent argument against its child's bindings before moving up the chain.
+        Map<TypeVariable<?>, Class<?>> bindings = new LinkedHashMap<>();
+        for (Class<?> owner = rawType; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
+            TypeVariable<?>[] variables = owner.getTypeParameters();
+            Type[] arguments = genericType instanceof ParameterizedType p && p.getRawType() == owner
+                    ? p.getActualTypeArguments() : variables;
+            for (int i = 0; i < variables.length; i++) {
+                Type argument = i < arguments.length ? arguments[i] : variables[i];
+                Class<?> target = resolveTargetType(argument, bindings, null);
+                if (target == Object.class && argument != variables[i]) {
+                    // An unbounded wildcard still has to respect the declaration's upper bound.
+                    target = resolveTargetType(variables[i], bindings, null);
+                }
+                bindings.put(variables[i], target);
             }
-            Type[] bounds = typeVariable.getBounds();
-            return bounds.length == 0 ? Object.class : resolveType(bounds[0], typeVariables);
+            genericType = owner.getGenericSuperclass();
         }
-        return type;
+        return bindings;
     }
 
-    private static Map<String, Type> resolveTypeVariables(Class<?> rawType, Type genericType) {
-        if (!(genericType instanceof ParameterizedType parameterized)) {
-            return Map.of();
+    private static Class<?> resolveTargetType(Type type, Map<TypeVariable<?>, Class<?>> bindings, String fieldName) {
+        if (type instanceof WildcardType wildcard) {
+            Type[] upper = wildcard.getUpperBounds();
+            return upper.length == 0 ? Object.class : resolveTargetType(upper[0], bindings, fieldName);
         }
-        if (parameterized.getRawType() != rawType) {
-            return Map.of();
+        if (type instanceof GenericArrayType array) {
+            return resolveTargetType(array.getGenericComponentType(), bindings, fieldName).arrayType();
         }
-        TypeVariable<?>[] variables = rawType.getTypeParameters();
-        Type[] arguments = parameterized.getActualTypeArguments();
-        Map<String, Type> mappings = new HashMap<>(variables.length);
-        for (int i = 0; i < variables.length && i < arguments.length; i++) {
-            mappings.put(variables[i].getName(), arguments[i]);
+        if (!(type instanceof TypeVariable<?> variable)) {
+            return RuntimeTypes.rawClass(type);
         }
-        return Map.copyOf(mappings);
+        Class<?> target = bindings.get(variable);
+        if (variable.getGenericDeclaration() == RuntimeTypes.class) {
+            // Generated metadata retains the variable name and bounds but not its declaring class.
+            for (var entry : bindings.entrySet()) {
+                if (!entry.getKey().getName().equals(variable.getName())) {
+                    continue;
+                }
+                // Bindings are ordered child to parent. Only a repeated variable name needs
+                // a lookup: inherited fields are exposed by the ancestor's generated reflector.
+                if (target == null || (fieldName != null && hasMappedField(entry.getKey(), fieldName))) {
+                    target = entry.getValue();
+                }
+            }
+        }
+        if (target != null) {
+            return target;
+        }
+        Type[] bounds = variable.getBounds();
+        return bounds.length == 0 ? Object.class : resolveTargetType(bounds[0], bindings, fieldName);
     }
 
-    private static Class<?> resolveRawType(Type type) {
-        if (type instanceof Class<?> clazz) {
-            return clazz;
-        }
-        if (type instanceof ParameterizedType parameterized && parameterized.getRawType() instanceof Class<?> raw) {
-            return raw;
-        }
-        return null;
+    private static boolean hasMappedField(TypeVariable<?> variable, String fieldName) {
+        Reflector<?> owner = ReflectorRegistry.get((Class<?>) variable.getGenericDeclaration());
+        return owner != null && owner.hasField(fieldName);
     }
 
-    private static Class<?> wrapPrimitive(Class<?> type) {
-        if (type == null || !type.isPrimitive()) {
-            return type;
-        }
-        return switch (type.getName()) {
-            case "boolean" -> Boolean.class;
-            case "byte" -> Byte.class;
-            case "short" -> Short.class;
-            case "int" -> Integer.class;
-            case "long" -> Long.class;
-            case "float" -> Float.class;
-            case "double" -> Double.class;
-            case "char" -> Character.class;
-            default -> type;
-        };
-    }
-
-    private static Object primitiveDefault(Class<?> type) {
-        if (type == null || !type.isPrimitive()) {
-            return null;
-        }
-        return switch (type.getName()) {
-            case "boolean" -> Boolean.FALSE;
-            case "byte" -> (byte) 0;
-            case "short" -> (short) 0;
-            case "int" -> 0;
-            case "long" -> 0L;
-            case "float" -> 0F;
-            case "double" -> 0D;
-            case "char" -> '\0';
-            default -> null;
-        };
-    }
-
-    /** Converts {@code displayName} → {@code display_name}. Returns a lower-case result. */
+    /** Converts {@code displayName} → {@code display_name} and {@code HTTPStatus} → {@code http_status}. */
     private static String camelToSnake(String name) {
         if (name == null || name.isEmpty()) {
             return name;
@@ -377,7 +414,9 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         for (int i = 0; i < name.length(); i++) {
             char current = name.charAt(i);
             if (Character.isUpperCase(current)) {
-                if (i > 0) {
+                // Keep an acronym together. Split only when a capital starts a new word.
+                if (i > 0 && (Character.isLowerCase(name.charAt(i - 1))
+                        || i + 1 < name.length() && Character.isLowerCase(name.charAt(i + 1)))) {
                     builder.append('_');
                 }
                 builder.append(Character.toLowerCase(current));
@@ -390,12 +429,10 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
 
     // ==================== value records ====================
 
-    private record MappingCacheKey(Type type,
-                                   Class<?> reflectorType) {
-    }
-
-    private record MappingPlan(Strategy strategy,
+    private record MappingPlan(WeakReference<Reflector<?>> owner,
+                               Strategy strategy,
                                Map<String, FieldBinding> fieldByKey,
+                               int fieldCount,
                                int[] setterFieldIndex,
                                Object[] constructorDefaults) {
         private boolean usesConstructor() {

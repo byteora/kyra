@@ -21,7 +21,7 @@ public final class PredicateBuilder {
     }
 
     public PredicateBuilder and(boolean include, Consumer<PredicateBuilder> consumer) {
-        return add("AND", include, nested(consumer));
+        return include ? and(nested(consumer)) : this;
     }
 
     public PredicateBuilder or(Consumer<PredicateBuilder> consumer) {
@@ -29,7 +29,7 @@ public final class PredicateBuilder {
     }
 
     public PredicateBuilder or(boolean include, Consumer<PredicateBuilder> consumer) {
-        return add("OR", include, nested(consumer));
+        return include ? or(nested(consumer)) : this;
     }
 
     public PredicateBuilder and(Condition condition) {
@@ -53,7 +53,7 @@ public final class PredicateBuilder {
     }
 
     public PredicateBuilder not(boolean include, Consumer<PredicateBuilder> consumer) {
-        return add("AND", include, Conditions.not(nestedRaw(consumer)));
+        return include ? not(nestedRaw(consumer)) : this;
     }
 
     public PredicateBuilder not(Condition condition) {

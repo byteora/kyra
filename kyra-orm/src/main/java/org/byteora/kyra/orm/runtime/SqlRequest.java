@@ -13,6 +13,11 @@ public record SqlRequest(String sql, Object[] args) {
         return args.clone();
     }
 
+    /** Binding view. The caller must not retain or modify the array. */
+    public Object[] argsView() {
+        return args;
+    }
+
     public SqlRequest withSql(String sql) {
         return new SqlRequest(sql, args);
     }

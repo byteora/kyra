@@ -59,9 +59,11 @@ public final class SheetRow {
 
     public SheetRow cell(Cell... cells) {
         Objects.requireNonNull(cells, "cells");
+        CellRef.requireSpace(nextColumn, cells.length);
         for (Cell cell : cells) {
             Cell value = cell == null ? Cell.blank() : cell;
-            value.applyTo(sheet.cell(row, nextColumn++));
+            value.applyTo(sheet.cell(row, nextColumn), sheet.workbook().date1904());
+            nextColumn++;
         }
         return this;
     }
@@ -72,18 +74,11 @@ public final class SheetRow {
     }
 
     public SheetRow skip() {
-        CellRef.requireValid(row, nextColumn + 1);
-        nextColumn++;
-        return this;
+        return skip(1);
     }
 
     public SheetRow skip(int count) {
-        if (count < 0) {
-            throw new IllegalArgumentException("Skip count must not be negative");
-        }
-        for (int i = 0; i < count; i++) {
-            skip();
-        }
+        nextColumn = CellRef.skipColumns(nextColumn, count);
         return this;
     }
 }

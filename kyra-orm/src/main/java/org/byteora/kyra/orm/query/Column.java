@@ -1,7 +1,6 @@
 package org.byteora.kyra.orm.query;
 
 import org.byteora.kyra.orm.runtime.dialect.RenderContext;
-import org.byteora.kyra.orm.runtime.dialect.SqlDialects;
 
 public final class Column<T, V> implements SqlExpression {
     private final Table<T> table;
@@ -31,9 +30,7 @@ public final class Column<T, V> implements SqlExpression {
     }
 
     public String expression(RenderContext context) {
-        var dbType = context.dialect().dbType();
-        String qualifier = context == null ? table.qualifier() : context.columnQualifier(table);
-        return SqlDialects.identifiers(dbType).columnReference(qualifier, columnName);
+        return context.dialect().identifiers().columnReference(context.columnQualifier(table), columnName);
     }
 
     @Override

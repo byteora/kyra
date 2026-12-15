@@ -10,6 +10,18 @@ public record CellStyle(
 ) {
     public static final CellStyle DEFAULT = builder().build();
 
+    public CellStyle {
+        font = font == null ? FontStyle.DEFAULT : font;
+        numberFormat = nullIfBlank(numberFormat);
+        fillColor = XmlColor.normalize(fillColor);
+        horizontalAlignment = nullIfBlank(horizontalAlignment);
+        verticalAlignment = nullIfBlank(verticalAlignment);
+    }
+
+    private static String nullIfBlank(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -33,12 +45,12 @@ public record CellStyle(
         private boolean wrapText;
 
         public Builder font(FontStyle font) {
-            this.font = font == null ? FontStyle.DEFAULT : font;
+            this.font = font;
             return this;
         }
 
         public Builder numberFormat(String numberFormat) {
-            this.numberFormat = numberFormat == null || numberFormat.isBlank() ? null : numberFormat;
+            this.numberFormat = numberFormat;
             return this;
         }
 
@@ -48,7 +60,7 @@ public record CellStyle(
         }
 
         public Builder horizontalAlignment(String horizontalAlignment) {
-            this.horizontalAlignment = normalizeAlignment(horizontalAlignment);
+            this.horizontalAlignment = horizontalAlignment;
             return this;
         }
 
@@ -58,7 +70,7 @@ public record CellStyle(
         }
 
         public Builder verticalAlignment(String verticalAlignment) {
-            this.verticalAlignment = normalizeAlignment(verticalAlignment);
+            this.verticalAlignment = verticalAlignment;
             return this;
         }
 
@@ -78,10 +90,6 @@ public record CellStyle(
 
         public CellStyle build() {
             return new CellStyle(font, numberFormat, fillColor, horizontalAlignment, verticalAlignment, wrapText);
-        }
-
-        private static String normalizeAlignment(String alignment) {
-            return alignment == null || alignment.isBlank() ? null : alignment;
         }
     }
 }

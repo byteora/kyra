@@ -4,11 +4,59 @@ import org.byteora.kyra.core.IEnum;
 import org.byteora.kyra.core.annotation.Reflect;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class JsonEnumTest {
+
+    enum Matrix implements IEnum<int[][]> {
+        ROW;
+        @Override public int[][] getValue() { return new int[][]{{1, 2}}; }
+    }
+
+    enum Groups implements IEnum<List<Integer>[]> {
+        ROW;
+        @Override
+        @SuppressWarnings("unchecked")
+        public List<Integer>[] getValue() {
+            return (List<Integer>[]) new List<?>[]{List.of(1, 2)};
+        }
+    }
+
+    @Test
+    void arrayCodesMatchByContentsIncludingNestedPrimitiveArrays() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        assertSame(Matrix.ROW, mapper.fromJson(mapper.toJson(Matrix.ROW), Matrix.class));
+        assertThrows(JsonException.class, () -> mapper.fromJson("[[2,1]]", Matrix.class));
+    }
+
+    @Test
+    void genericArrayCodesRetainTheirElementType() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        assertSame(Groups.ROW, mapper.fromBytes(mapper.toBytes(Groups.ROW), Groups.class));
+    }
+
+    interface GroupCode<T> extends IEnum<List<T>> {}
+
+    enum Group implements GroupCode<Integer> {
+        PAIR;
+
+        @Override
+        public List<Integer> getValue() {
+            return List.of(1, 2);
+        }
+    }
+
+    @Test
+    void inheritedEnumValueRetainsItsCollectionElementType() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        assertEquals("[1,2]", mapper.toJson(Group.PAIR));
+        assertSame(Group.PAIR, mapper.fromJson("[1,2]", Group.class));
+        assertSame(Group.PAIR, mapper.fromBytes(mapper.toBytes(Group.PAIR), Group.class));
+    }
 
     public enum Status implements IEnum<Integer> {
         ON(1), OFF(0);

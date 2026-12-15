@@ -1,5 +1,7 @@
 package org.byteora.kyra.orm.processor;
 
+import org.byteora.kyra.processor.ReflectorInstallerGenerator;
+
 import javax.annotation.processing.Filer;
 import javax.lang.model.element.Element;
 import javax.tools.FileObject;
@@ -183,7 +185,8 @@ final class GeneratedSupportIndexStore {
     private record Entry(String kind, String typeName, String generatedTypeName) {
     }
 
-    record ReflectRegistration(String typeName, String reflectorTypeName) {
+    record ReflectRegistration(String typeName, String reflectorTypeName)
+            implements ReflectorInstallerGenerator.Registration {
     }
 
     record TableRegistration(String typeName, String tableTypeName) {

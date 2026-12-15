@@ -18,6 +18,11 @@ import java.lang.annotation.Target;
  *     written at the parent level, and matching properties are routed back to it on read.</li>
  * </ul>
  *
+ * <p>Nested prefixes are concatenated. On read, named properties take precedence over dynamic
+ * maps, then the longest matching map prefix wins. The writer rejects map keys that would route
+ * to another declared field or map, even when that field is null. Use distinct prefixes to avoid
+ * collisions. A null generic child whose type is erased reserves its whole prefix on write.
+ *
  * <p>The annotation is read at runtime through the generic annotation-metadata channel, so the
  * enclosing type must be annotated with {@code @Reflect(annotationMetadata = true)} for flattening
  * to take effect. Otherwise the field is serialized as a normal nested value.

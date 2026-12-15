@@ -14,6 +14,8 @@ import org.byteora.kyra.orm.runtime.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Type;
+import java.sql.Statement;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -21,6 +23,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class BaseMapperImplIdStrategyTest {
@@ -108,7 +111,22 @@ public class BaseMapperImplIdStrategyTest {
         assertEquals(77L, entity.getId());
     }
 
+    @Test
+    void legacyBatchExecutorPreservesRunsAndHandlesJdbcSentinels() {
+        var executor = new RecordingSqlExecutor();
+        executor.status = Statement.SUCCESS_NO_INFO;
+        var a = new SqlRequest("a", new Object[]{1});
+        var b = new SqlRequest("b", new Object[]{2});
+        assertEquals(4, executor.executeOrderedBatch(List.of(a, b, b, a)));
+        assertEquals(3, executor.batchCalls);
+        assertEquals("a", executor.lastBatchSql);
+        executor.status = Statement.EXECUTE_FAILED;
+        assertThrows(SqlExecutorException.class, () -> executor.executeOrderedBatch(List.of(a)));
+    }
+
     private static final class RecordingSqlExecutor implements SqlExecutor {
+        private int batchCalls;
+        private int status = 1;
         private TypeConverter typeConverter = new TypeConverter();
         private IdGenerator idGenerator;
         private final SqlGenerator sqlGenerator = new StubSqlGenerator();
@@ -144,10 +162,11 @@ public class BaseMapperImplIdStrategyTest {
 
         @Override
         public int[] executeBatch(String sql, List<Object[]> batchArgs) {
+            batchCalls++;
             this.lastBatchSql = sql;
             this.lastBatchArgs = batchArgs;
             int[] results = new int[batchArgs.size()];
-            java.util.Arrays.fill(results, 1);
+            java.util.Arrays.fill(results, status);
             return results;
         }
 
@@ -179,6 +198,13 @@ public class BaseMapperImplIdStrategyTest {
         @Override
         public <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Class<T> resultType) {
             return selectList(sql, args, resultType);
+        }
+
+        @Override
+        public <T, E extends Exception> void forEach(String sql, Object[] args, SqlExecutionContext context,
+                                                    Type elementType, int fetchSize, RowHandler<? super T, E> handler) {
+            this.lastSql = sql;
+            this.lastArgs = args;
         }
 
         @Override

@@ -4,13 +4,6 @@ plugins {
 
 val quarkusVersion: String by project
 
-java {
-    toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
-    }
-    withSourcesJar()
-}
-
 dependencies {
     api(project(":kyra-orm"))
     api(project(":kyra-json"))
@@ -19,15 +12,8 @@ dependencies {
     implementation("io.quarkus:quarkus-arc")
     implementation("io.quarkus:quarkus-rest")
 
-    testImplementation(platform("org.junit:junit-bom:5.10.0"))
-    testImplementation("org.junit.jupiter:junit-jupiter")
     testCompileOnly(project(":kyra-processor"))
     testAnnotationProcessor(project(":kyra-processor"))
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-}
-
-tasks.test {
-    useJUnitPlatform()
 }
 
 tasks.processResources {

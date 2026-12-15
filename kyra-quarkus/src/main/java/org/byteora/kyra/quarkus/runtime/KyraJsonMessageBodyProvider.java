@@ -51,7 +51,7 @@ public final class KyraJsonMessageBodyProvider
                            MultivaluedMap<String, String> httpHeaders, InputStream entityStream) throws IOException {
         Type targetType = genericType == null ? type : genericType;
         try {
-            return jsonMapper.fromBytes(entityStream.readAllBytes(), targetType);
+            return jsonMapper.readFrom(entityStream, targetType);
         } catch (JsonException ex) {
             throw new BadRequestException(ex.getMessage(), ex);
         }

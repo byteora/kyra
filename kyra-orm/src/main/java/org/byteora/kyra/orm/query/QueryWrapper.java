@@ -1,9 +1,11 @@
 package org.byteora.kyra.orm.query;
 
+import org.byteora.kyra.orm.runtime.RowHandler;
 import org.byteora.kyra.orm.runtime.SqlExecutionContext;
 import org.byteora.kyra.orm.runtime.SqlExecutor;
 import org.byteora.kyra.orm.runtime.SqlRequest;
 import org.byteora.kyra.orm.runtime.SqlExecutorException;
+import org.byteora.kyra.orm.runtime.internal.QueryTerminals;
 import org.byteora.kyra.orm.xml.SqlCommandType;
 
 import java.lang.reflect.Type;
@@ -15,7 +17,7 @@ import java.util.function.Consumer;
 
 public final class QueryWrapper<R> {
     private final List<SqlExpression> selectExpressions = new ArrayList<>();
-    private final List<JoinSpec> joins = new ArrayList<>();
+    private final List<QueryJoin> joins = new ArrayList<>();
     private final List<SqlExpression> groupByExpressions = new ArrayList<>();
     private final WhereWrapper whereWrapper = new WhereWrapper();
     private final SqlExecutor sqlExecutor;
@@ -24,6 +26,7 @@ public final class QueryWrapper<R> {
     private Table<?> from;
     private boolean explicitSelect;
     private boolean selectAll;
+    private int fetchSize;
 
     QueryWrapper(SqlExecutor sqlExecutor, Type resultType) {
         this.sqlExecutor = Objects.requireNonNull(sqlExecutor, "sqlExecutor");
@@ -105,16 +108,14 @@ public final class QueryWrapper<R> {
 
     public QueryWrapper<R> groupBy(SqlExpression... expressions) {
         groupByExpressions.clear();
-        Collections.addAll(groupByExpressions, expressions);
+        for (SqlExpression expression : expressions) {
+            groupByExpressions.add(Expressions.reference(expression));
+        }
         return this;
     }
 
     public QueryWrapper<R> groupBy(NamedSqlExpression... expressions) {
-        groupByExpressions.clear();
-        for (NamedSqlExpression expression : expressions) {
-            groupByExpressions.add(expression.aliasRef());
-        }
-        return this;
+        return groupBy((SqlExpression[]) expressions);
     }
 
     public QueryWrapper<R> groupByAlias(String... aliases) {
@@ -162,6 +163,15 @@ public final class QueryWrapper<R> {
         return this;
     }
 
+    /** Sets a positive JDBC fetch hint for forEach; this is not a result limit. */
+    public QueryWrapper<R> fetchSize(int size) {
+        if (size <= 0) {
+            throw new IllegalArgumentException("fetchSize must be positive");
+        }
+        this.fetchSize = size;
+        return this;
+    }
+
     public QueryDefinition toDefinition() {
         if (from == null) {
             throw new SqlExecutorException("QueryWrapper requires from(table) before rendering SQL");
@@ -170,7 +180,7 @@ public final class QueryWrapper<R> {
                 List.copyOf(selectExpressions),
                 selectAll,
                 from,
-                joins.stream().map(join -> new QueryJoin(join.joinType(), join.table(), join.on())).toList(),
+                List.copyOf(joins),
                 List.copyOf(groupByExpressions),
                 having,
                 whereWrapper.toDefinition()
@@ -178,58 +188,67 @@ public final class QueryWrapper<R> {
     }
 
     public R one() {
-        SqlRequest request = renderQuery(sqlExecutor);
+        SqlRequest request = renderQuery(toDefinition());
         return sqlExecutor.selectOne(request.sql(), request.args(), context("one"), resultType);
     }
 
     public List<R> list() {
-        SqlRequest request = renderQuery(sqlExecutor);
+        SqlRequest request = renderQuery(toDefinition());
         return sqlExecutor.selectList(request.sql(), request.args(), context("list"), resultType);
     }
 
+    /** Consumes rows synchronously, closing the JDBC resources even if the handler fails. */
+    public <E extends Exception> void forEach(RowHandler<? super R, E> handler) throws E {
+        SqlRequest request = renderQuery(toDefinition());
+        sqlExecutor.forEach(request.sql(), request.args(), context("forEach"), resultType, fetchSize, handler);
+    }
+
+    /** Counts result rows (groups for grouped queries), ignoring the DSL's limit and offset. */
     public long count() {
-        QueryDefinition definition = toDefinition();
-        SqlRequest request = sqlExecutor.getSqlGenerator().renderQuery(definition, sqlExecutor.getDbType());
-        SqlRequest countRequest = sqlExecutor.getSqlGenerator().rewriteCount(definition, sqlExecutor.getDbType());
-        SqlExecutionContext context = contextBuilder("count")
-                .countRequest(countRequest)
-                .build();
-        return sqlExecutor.getSqlPagingSupport().count(sqlExecutor, context, request.sql(), request.args());
+        return QueryTerminals.count(contextBuilder("count"), toDefinition(), this::renderQuery);
     }
 
     public Page<R> page(int current, int size) {
         return page(Paging.of(current, size));
     }
 
+    /** Applies one page to an unbounded query; cannot be combined with {@code limit(...)}. */
     public Page<R> page(Paging paging) {
         Objects.requireNonNull(paging, "paging");
-        QueryDefinition definition = toDefinition();
-        SqlRequest request = sqlExecutor.getSqlGenerator().renderQuery(definition, sqlExecutor.getDbType());
-        SqlRequest countRequest = sqlExecutor.getSqlGenerator().rewriteCount(definition, sqlExecutor.getDbType());
-        SqlExecutionContext context = contextBuilder("page")
-                .paging(paging)
-                .countRequest(countRequest)
-                .build();
-        return sqlExecutor.getSqlPagingSupport().page(sqlExecutor, context, request.sql(), request.args(), paging, resultType);
+        return QueryTerminals.page(contextBuilder("page"), toDefinition(), this::renderQuery, paging, resultType);
+    }
+
+    /** The same window as {@link #page(Paging)} without the count query. {@code total} is null. */
+    public Page<R> slice(int current, int size) {
+        return QueryTerminals.slice(contextBuilder("slice"), toDefinition(), this::renderQuery,
+                Paging.of(current, size), resultType);
+    }
+
+    /**
+     * Keyset page ordered by the entity id. A null cursor starts at the first id.
+     * This replaces any previous order and limit.
+     */
+    public List<R> seek(Object afterExclusive, int size) {
+        if (from == null) {
+            throw new SqlExecutorException("seek(...) requires from(...)");
+        }
+        if (size < 1) {
+            throw new IllegalArgumentException("size must be positive");
+        }
+        Column<?, ?> id = from.idColumn();
+        if (afterExclusive != null) {
+            whereWrapper.and(id.gt(afterExclusive));
+        }
+        whereWrapper.orderBy(id.asc()).limit(size);
+        return list();
     }
 
     public boolean exists() {
-        QueryDefinition base = toDefinition();
-        QueryDefinition existsDefinition = new QueryDefinition(
-                List.of(Expressions.raw("1")),
-                false,
-                base.from(),
-                base.joins(),
-                base.groupByExpressions(),
-                base.having(),
-                new WhereDefinition(base.where().condition(), List.of(), 1, null)
-        );
-        SqlRequest request = sqlExecutor.getSqlGenerator().renderQuery(existsDefinition, sqlExecutor.getDbType());
-        return !sqlExecutor.selectList(request.sql(), request.args(), context("exists"), Integer.class).isEmpty();
+        return QueryTerminals.exists(context("exists"), toDefinition());
     }
 
-    private SqlRequest renderQuery(SqlExecutor sqlExecutor) {
-        return sqlExecutor.getSqlGenerator().renderQuery(toDefinition(), sqlExecutor.getDbType());
+    private SqlRequest renderQuery(QueryDefinition definition) {
+        return sqlExecutor.getSqlGenerator().renderQuery(definition, sqlExecutor.getDbType());
     }
 
     private SqlExecutionContext context(String methodName) {
@@ -243,7 +262,7 @@ public final class QueryWrapper<R> {
     }
 
     private void addJoin(String joinType, Table<?> table, Condition on) {
-        joins.add(new JoinSpec(joinType, table, on));
+        joins.add(new QueryJoin(joinType, table, on));
     }
 
     public static final class JoinStep<R> {
@@ -267,9 +286,6 @@ public final class QueryWrapper<R> {
             consumer.accept(builder);
             return on(builder.build());
         }
-    }
-
-    private record JoinSpec(String joinType, Table<?> table, Condition on) {
     }
 
 }

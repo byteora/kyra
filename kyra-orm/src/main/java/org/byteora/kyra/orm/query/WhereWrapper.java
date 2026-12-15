@@ -28,6 +28,14 @@ public final class WhereWrapper {
         return this;
     }
 
+    public WhereWrapper and(Condition condition) {
+        if (condition == null) {
+            return this;
+        }
+        where = where == null ? condition : Conditions.and(where, condition);
+        return this;
+    }
+
     public WhereWrapper orderBy(Consumer<OrderBuilder> consumer) {
         OrderBuilder builder = new OrderBuilder();
         consumer.accept(builder);

@@ -30,6 +30,23 @@ public class GenericResolutionTest {
     }
 
     @Reflect
+    public static final class Shadow<T> extends GenericBase<Long> {
+        public T other;
+        public List<T> items;
+    }
+
+    @Test
+    void repeatedVariableNamesAreResolvedInTheirOwnDeclarations() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        var type = new TypeRef<Shadow<Integer>>() {};
+        var row = mapper.fromJson("{\"value\":9007199254740993,\"other\":3,\"items\":[5]}", type);
+        assertEquals(9007199254740993L, row.value);
+        assertEquals(3, row.other);
+        assertEquals(List.of(5), row.items);
+        assertEquals(3, mapper.fromBytes(mapper.toBytes(row), type).other);
+    }
+
+    @Reflect
     public record Pair<A, B>(A first, B second) {
     }
 
@@ -215,6 +232,22 @@ public class GenericResolutionTest {
             this.url = url;
         }
     }
+
+    @Test
+    void polymorphicArraysAndTypedListsIncludeSubclassFields() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        EnterGameResult child = new EnterGameResult();
+        child.setUrl("example");
+        child.setStatusCode(200);
+        BaseApiResult base = new BaseApiResult();
+        String expected = "[" + mapper.toJson(base) + ",null," + mapper.toJson(child) + "]";
+        assertEquals(expected, mapper.toJson(new BaseApiResult[]{base, null, child}));
+        assertEquals("{\"items\":[" + mapper.toJson(child) + "]}",
+                mapper.toJson(new Results(List.of(child))));
+    }
+
+    @Reflect
+    public record Results(List<BaseApiResult> items) {}
 
     @Test
     void inheritedPrimitiveIntFieldRoundTrip() {

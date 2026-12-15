@@ -13,6 +13,7 @@ import com.example.simple.mapper.UserMapper;
 import com.example.simple.mapper.UserMapperImpl;
 import org.byteora.kyra.orm.query.Page;
 import org.byteora.kyra.orm.query.Paging;
+import org.byteora.kyra.orm.query.Tables;
 import org.byteora.kyra.orm.runtime.DbType;
 import org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor;
 import org.babyfish.jimmer.sql.JSqlClient;
@@ -45,6 +46,7 @@ import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.infra.Blackhole;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -70,6 +72,16 @@ public class SimpleMapperPerformanceBenchmark {
     @Benchmark
     public User kyraSelectById(BenchmarkState state) {
         return state.kyraMapper.selectById(state.selectId);
+    }
+
+    @Benchmark
+    public void kyraReadAllList(BenchmarkState state, Blackhole sink) {
+        state.kyra.from(Tables.get(User.class)).list().forEach(sink::consume);
+    }
+
+    @Benchmark
+    public void kyraReadAllForEach(BenchmarkState state, Blackhole sink) {
+        state.kyra.from(Tables.get(User.class)).forEach(sink::consume);
     }
 
     @Benchmark
@@ -330,6 +342,7 @@ public class SimpleMapperPerformanceBenchmark {
     @State(Scope.Benchmark)
     public static class BenchmarkState {
         private DataSource dataSource;
+        private org.byteora.kyra.orm.query.DSLContext kyra;
         private UserMapper kyraMapper;
         private SqlSessionFactory myBatisFactory;
         private SqlSessionFactory myBatisPlusFactory;
@@ -364,7 +377,10 @@ public class SimpleMapperPerformanceBenchmark {
 
             initializeSchema(dataSource);
             this.dataSource = dataSource;
-            this.kyraMapper = createKyraMapper(dataSource);
+            var executor = new DefaultSqlExecutor(dataSource);
+            executor.setDbType(DbType.H2);
+            this.kyra = new org.byteora.kyra.orm.query.DSLContext(executor);
+            this.kyraMapper = new UserMapperImpl(executor);
             this.myBatisFactory = createMyBatisFactory(dataSource);
             this.myBatisPlusFactory = createMyBatisPlusFactory(dataSource);
             this.jooq = createJooq(dataSource);
@@ -388,12 +404,6 @@ public class SimpleMapperPerformanceBenchmark {
             this.plusBatchBase = new AtomicLong(6_000_000L);
             this.jooqBatchBase = new AtomicLong(7_000_000L);
             this.jimmerBatchBase = new AtomicLong(8_000_000L);
-        }
-
-        private UserMapper createKyraMapper(DataSource dataSource) {
-            DefaultSqlExecutor sqlExecutor = new DefaultSqlExecutor(dataSource);
-            sqlExecutor.setDbType(DbType.H2);
-            return new UserMapperImpl(sqlExecutor);
         }
 
         private SqlSessionFactory createMyBatisFactory(DataSource dataSource) {

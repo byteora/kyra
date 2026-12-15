@@ -1,12 +1,15 @@
 package org.byteora.kyra.core;
 
+import org.byteora.kyra.core.runtime.RuntimeTypes;
+
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 
 public final class EnumSupport {
 
@@ -15,7 +18,25 @@ public final class EnumSupport {
      * given class, so we avoid repeating the {@code getGenericInterfaces()} reflection scan on every
      * row read (ORM) or JSON value decode.
      */
-    private static final ConcurrentHashMap<Class<?>, Type> VALUE_TYPE_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<Type> VALUE_TYPES = new ClassValue<>() {
+        @Override
+        protected Type computeValue(Class<?> type) {
+            return resolveValueType(type);
+        }
+    };
+
+    // getEnumConstants() clones the array. Keep one private copy per enum, but read
+    // getValue() at lookup time: codes may be arrays or other non-hashable values.
+    private static final ClassValue<Object[]> CONSTANTS = new ClassValue<>() {
+        @Override
+        protected Object[] computeValue(Class<?> type) {
+            Object[] constants = type.getEnumConstants();
+            if (constants == null || constants.length == 0) {
+                throw new IllegalArgumentException("Enum " + type.getName() + " has no constants");
+            }
+            return constants;
+        }
+    };
 
     private EnumSupport() {
     }
@@ -29,7 +50,7 @@ public final class EnumSupport {
     }
 
     public static Type valueType(Class<?> enumClass) {
-        return VALUE_TYPE_CACHE.computeIfAbsent(enumClass, EnumSupport::resolveValueType);
+        return VALUE_TYPES.get(enumClass);
     }
 
     private static Type resolveValueType(Class<?> enumClass) {
@@ -93,19 +114,37 @@ public final class EnumSupport {
     }
 
     private static Type resolveArgument(Type argument, Map<TypeVariable<?>, Type> inherited) {
+        if (inherited.isEmpty()) return argument;
         if (argument instanceof TypeVariable<?> variable) {
-            Type bound = inherited.get(variable);
-            return bound != null ? bound : argument;
+            return inherited.getOrDefault(variable, variable);
+        }
+        // An intermediate interface can encode its T inside the value, e.g. IEnum<List<T>>.
+        if (argument instanceof ParameterizedType type) {
+            return RuntimeTypes.parameterized((Class<?>) type.getRawType(),
+                    resolveArgument(type.getOwnerType(), inherited),
+                    resolveArguments(type.getActualTypeArguments(), inherited));
+        }
+        if (argument instanceof WildcardType wildcard) {
+            return RuntimeTypes.wildcard(resolveArguments(wildcard.getUpperBounds(), inherited),
+                    resolveArguments(wildcard.getLowerBounds(), inherited));
+        }
+        if (argument instanceof GenericArrayType array) {
+            Type component = resolveArgument(array.getGenericComponentType(), inherited);
+            return component instanceof Class<?> raw ? raw.arrayType() : RuntimeTypes.array(component);
         }
         return argument;
     }
 
-    private static Type normalize(Type type) {
-        if (type instanceof Class<?>) {
-            return type;
+    private static Type[] resolveArguments(Type[] arguments, Map<TypeVariable<?>, Type> inherited) {
+        for (int i = 0; i < arguments.length; i++) {
+            arguments[i] = resolveArgument(arguments[i], inherited);
         }
-        if (type instanceof ParameterizedType parameterizedType) {
-            return parameterizedType;
+        return arguments;
+    }
+
+    private static Type normalize(Type type) {
+        if (type instanceof Class<?> || type instanceof ParameterizedType || type instanceof GenericArrayType) {
+            return type;
         }
         if (type instanceof TypeVariable<?> variable) {
             Type[] bounds = variable.getBounds();
@@ -114,15 +153,10 @@ public final class EnumSupport {
         return Object.class;
     }
 
-    @SuppressWarnings("unchecked")
     public static <E extends Enum<E>> E parse(Class<E> enumType, Object value) {
-        E[] constants = enumType.getEnumConstants();
-        if (constants == null || constants.length == 0) {
-            throw new IllegalArgumentException("Enum " + enumType.getName() + " has no constants");
-        }
-        for (E constant : constants) {
-            if (Objects.equals(((IEnum<Object>) constant).getValue(), value)) {
-                return constant;
+        for (Object constant : CONSTANTS.get(enumType)) {
+            if (Objects.deepEquals(toValue(constant), value)) {
+                return enumType.cast(constant);
             }
         }
         throw new IllegalArgumentException("No " + enumType.getSimpleName() + " constant matches value: " + value);

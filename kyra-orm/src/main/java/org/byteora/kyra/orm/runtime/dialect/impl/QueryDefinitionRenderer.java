@@ -22,7 +22,6 @@ public final class QueryDefinitionRenderer implements QueryRenderer {
 
         var definition = queryModel.definition();
         StringBuilder sql = context.sql();
-        List<Object> args = context.args();
         sql.append("SELECT ");
         if (definition.selectAll() || queryModel.selectItems().isEmpty()) {
             appendSelectAll(definition.from(), queryModel.joinItems(), context);
@@ -34,7 +33,7 @@ public final class QueryDefinitionRenderer implements QueryRenderer {
                 appendSelectItem(queryModel.selectItems().get(i), context);
             }
         }
-        sql.append(" FROM ").append(definition.from().tableReference(context.dialect().dbType()));
+        sql.append(" FROM ").append(context.tableReference(definition.from()));
         for (JoinItem join : queryModel.joinItems()) {
             appendJoinItem(join, context);
         }
@@ -56,15 +55,6 @@ public final class QueryDefinitionRenderer implements QueryRenderer {
                 false
         ), context);
         return context.toRequest();
-    }
-
-    static void configureSingleTableQualification(Table<?> table, RenderContext context) {
-        context.clearColumnQualifiers();
-        if (table.alias() != null && !table.alias().isBlank()) {
-            context.qualify(table, table.alias());
-        } else {
-            context.qualify(table, null);
-        }
     }
 
     private static void configureColumnQualification(QueryModel queryModel, RenderContext context) {
@@ -108,26 +98,26 @@ public final class QueryDefinitionRenderer implements QueryRenderer {
                 .append(' ')
                 .append(joinItem.joinType())
                 .append(' ')
-                .append(joinItem.table().tableReference(context.dialect().dbType()))
+                .append(context.tableReference(joinItem.table()))
                 .append(" ON ");
         joinItem.on().appendTo(context);
     }
 
-    static void appendWhere(WhereClause whereClause, RenderContext context) {
+    private static void appendWhere(WhereClause whereClause, RenderContext context) {
         if (whereClause != null && whereClause.present()) {
             context.sql().append(" WHERE ");
             whereClause.condition().appendTo(context);
         }
     }
 
-    static void appendHaving(HavingClause havingClause, RenderContext context) {
+    private static void appendHaving(HavingClause havingClause, RenderContext context) {
         if (havingClause != null && havingClause.present()) {
             context.sql().append(" HAVING ");
             havingClause.condition().appendTo(context);
         }
     }
 
-    static void appendOrder(List<OrderItem> orderItems, RenderContext context) {
+    private static void appendOrder(List<OrderItem> orderItems, RenderContext context) {
         if (orderItems.isEmpty()) {
             return;
         }

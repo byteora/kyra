@@ -3,19 +3,19 @@ package org.byteora.kyra.orm.dynamic;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public final class DynamicSqlContext {
-    /**
-     * Caches the dotted-path split of binding expressions (e.g. {@code "query.minAge"} →
-     * {@code ["query", "minAge"]}). Expressions come from the (compile-time) SQL templates, so the
-     * key space is bounded by the number of statements. The returned arrays are treated as read-only
-     * by all callers, so sharing a single instance per expression is safe.
-     */
-    private static final Map<String, String[]> PATH_CACHE = new ConcurrentHashMap<>();
+    private static final String LOOP_ALIAS = "__frch_";
+
+    // Runtime templates can introduce arbitrary paths. A collision evicts one entry;
+    // readers always see a complete key and its read-only parts together.
+    private record Path(String expression, String[] parts) {}
+    private static final AtomicReferenceArray<Path> PATH_CACHE = new AtomicReferenceArray<>(2048);
 
     private Map<String, Object> bindings;
     private boolean ownsBindings;
@@ -49,26 +49,10 @@ public final class DynamicSqlContext {
         String root = parts[0];
         for (Scope scope : scopes) {
             if (scope.values.containsKey(root)) {
-                return resolvePath(scope.values.get(root), parts, 1);
+                return PropertyAccess.resolvePath(scope.values.get(root), parts, 1);
             }
         }
-        if (bindings.containsKey(root)) {
-            return resolvePath(bindings.get(root), parts, 1);
-        }
-        if (bindings.containsKey("_parameter")) {
-            Object parameter = bindings.get("_parameter");
-            if (parameter instanceof Map<?, ?> map) {
-                Object value = map.get(root);
-                if (value != null || map.containsKey(root)) {
-                    return resolvePath(value, parts, 1);
-                }
-            }
-            if (isSimpleValue(parameter)) {
-                return null;
-            }
-            return resolvePath(parameter, parts, 0);
-        }
-        return null;
+        return PropertyAccess.resolveParts(bindings, parts);
     }
 
     public Object resolveFunction(String expression, Object argument) {
@@ -85,14 +69,19 @@ public final class DynamicSqlContext {
     }
 
     public void bind(String name, Object value) {
+        if (!scopes.isEmpty()) {
+            scopes.peek().add(name, value, null);
+            return;
+        }
+        writableBindings().put(name, value);
+    }
+
+    private Map<String, Object> writableBindings() {
         if (!ownsBindings) {
             bindings = new LinkedHashMap<>(bindings);
             ownsBindings = true;
         }
-        bindings.put(name, value);
-        if (!scopes.isEmpty()) {
-            scopes.peek().values.put(name, value);
-        }
+        return bindings;
     }
 
     public int nextUniqueNumber() {
@@ -108,13 +97,26 @@ public final class DynamicSqlContext {
     }
 
     static String[] splitPath(String expression) {
-        return PATH_CACHE.computeIfAbsent(expression, DynamicSqlContext::computeSplitPath);
+        // Runtime aliases scale with the largest loop, not with the number of templates.
+        if (expression.startsWith(LOOP_ALIAS) || expression.length() > 256) {
+            return computeSplitPath(expression);
+        }
+        int hash = expression.hashCode();
+        int slot = (hash ^ (hash >>> 16)) & (PATH_CACHE.length() - 1);
+        Path cached = PATH_CACHE.get(slot);
+        if (cached != null && cached.expression().equals(expression)) return cached.parts();
+        String[] parts = computeSplitPath(expression);
+        PATH_CACHE.set(slot, new Path(expression, parts));
+        return parts;
     }
 
     private static String[] computeSplitPath(String expression) {
         int dot = expression.indexOf('.');
         if (dot < 0) {
             return new String[]{expression};
+        }
+        if (expression.indexOf('.', dot + 1) < 0) {
+            return new String[]{expression.substring(0, dot), expression.substring(dot + 1)};
         }
         List<String> parts = new ArrayList<>();
         int start = 0;
@@ -125,14 +127,6 @@ public final class DynamicSqlContext {
         }
         parts.add(expression.substring(start));
         return parts.toArray(new String[0]);
-    }
-
-    private Object resolvePath(Object current, String[] parts, int startIndex) {
-        Object value = current;
-        for (int i = startIndex; i < parts.length; i++) {
-            value = PropertyAccess.getProperty(value, parts[i]);
-        }
-        return value;
     }
 
     String aliasExpression(String expression) {
@@ -147,34 +141,29 @@ public final class DynamicSqlContext {
 
     private String lookupAlias(String name) {
         for (Scope scope : scopes) {
+            if (!scope.values.containsKey(name)) continue;
             String alias = scope.aliases.get(name);
-            if (alias != null) {
-                return alias;
-            }
+            if (alias != null) return alias;
+            // Only #{...} needs a stable JDBC value. Conditions, ${...} and unused
+            // iteration indices can be discarded with the scope.
+            do {
+                alias = LOOP_ALIAS + name + "_" + nextUniqueNumber();
+            } while (bindings.containsKey(alias));
+            writableBindings().put(alias, scope.values.get(name));
+            scope.aliases.put(name, alias);
+            return alias;
         }
         return null;
     }
 
-    private boolean isSimpleValue(Object value) {
-        if (value == null) {
-            return true;
-        }
-        Class<?> type = value.getClass();
-        return type.isPrimitive()
-                || value instanceof Number
-                || value instanceof CharSequence
-                || value instanceof Boolean
-                || value instanceof Character
-                || type.isEnum();
-    }
-
     public static final class Scope {
-        private final Map<String, Object> values = new LinkedHashMap<>();
-        private final Map<String, String> aliases = new LinkedHashMap<>();
+        private final Map<String, Object> values = new HashMap<>();
+        private final Map<String, String> aliases = new HashMap<>();
 
         public void add(String name, Object value, String alias) {
             values.put(name, value);
-            aliases.put(name, alias);
+            if (alias == null) aliases.remove(name);
+            else aliases.put(name, alias);
         }
     }
 }

@@ -12,6 +12,11 @@ public final class Expressions {
         return new AliasReferenceExpression(alias);
     }
 
+    // Only a SELECT item declares an alias. Grouping and predicates reference it.
+    static SqlExpression reference(SqlExpression expression) {
+        return expression instanceof NamedSqlExpression named ? named.aliasRef() : expression;
+    }
+
     public static SqlExpression literal(Object value) {
         return new LiteralExpression(value);
     }

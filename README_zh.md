@@ -184,6 +184,26 @@ User decoded = mapper.fromJson(json, User.class);
 List<User> users = mapper.fromJson(jsonArray, new TypeRef<List<User>>() {});
 ```
 
+处理 HTTP 或文件时，可用 `mapper.readFrom(input, new TypeRef<List<User>>() {})` 和
+`mapper.writeTo(output, users)`。内置映射器直接读写流，不关闭调用方的流。Spring Boot 与
+Quarkus 适配器均使用这两个入口。写出数字列表只遍历一次，不复制整份列表；读取 `List` 仍会构建完整的结果集合。
+
+内置映射器读写时均拒绝同一对象内的重复属性名，包括 Map 键转为字符串后重名和 `@Flatten`
+展开后重名。嵌套 `@Flatten` 的前缀会拼接；读取时先匹配明确声明的属性，再匹配前缀最长的 Map。
+即使子对象为 `null`，写出时也会拒绝回读后会归到其他已知字段或 Map 的键。泛型擦除且子对象为空时，
+该子对象会保留其整个前缀（空前缀匹配所有键），请为它设置独立前缀。
+
+带 `@Alias` 的属性接受原名或别名，但不能同时传入两者。替换 `ReflectorRegistry` 中的注册对象后，
+已创建的映射器会在下一次使用该类型时更新缓存。
+
+`Number` 按数值读为 `Long`、`BigInteger` 或 `BigDecimal`。读取 `float`、`double` 溢出或写入
+`NaN`、正负无穷时抛出 `JsonException`。JDBC `Date` 使用日期字符串，`Time` 使用 `HH:mm:ss`
+或 `HH:mm:ss.SSS`，不接受无法精确表示的亚毫秒值；`Timestamp` 使用 ISO-8601 时间戳。
+声明为 `java.util.Date` 的字段也能根据日期或时间字符串还原对应的 JDBC `Date` 或 `Time`。
+若 ISO 时间戳带有毫秒以下的精度，则以 `java.sql.Timestamp` 保留纳秒，避免回写时丢失精度。
+未注册处理器的自定义 `Number` 必须通过 `toString()` 返回一个合法的 JSON 数字。
+`char` 和 `Character` 不接受超过一个 Java `char` 的值，空字符串分别读为 `'\0'` 和 `null`。
+
 自定义类型处理器：
 
 ```java
@@ -249,6 +269,11 @@ public interface UserMapper {
 </mapper>
 ```
 
+动态 SQL 表达式支持带符号的数值、减法和科学计数法，例如 `status == -1`、`amount - fee` 和
+`rate >= 1e-4`。整数运算超出 `long` 范围时改用 `BigInteger`，小数按 `BigDecimal` 计算。
+`${...}` 表达式中，引号内的 `}` 不会结束表达式。`<where>` 和 `<set>` 会跳过首尾及相邻普通 SQL 注释，
+反复移除多余的 `AND`、`OR` 或逗号。只有注释的片段不会生成子句或 `<foreach>` 分隔符。
+
 ## 运行时使用
 
 ### 直接使用 ORM
@@ -268,7 +293,9 @@ User user = userMapper.selectById(1L);
 
 ### SQL Debug 日志
 
-`DefaultSqlExecutor` 会在 `DEBUG` 级别打印执行 SQL 与参数。
+`DefaultSqlExecutor` 的 `DEBUG` 日志复用绑定到 JDBC 的值，不会再次调用类型转换器。
+每批最多预览前 3 条，每条最多展示 64 个参数，SQL 预览总长不超过 4096 个字符。
+长值会被截断，数组仅显示类型和长度。执行失败时记录 SQL 模板及原始异常。
 
 Spring Boot 示例：
 
@@ -299,7 +326,27 @@ User user = userMapper.one(UserTable.TABLE.id.eq(1L));
 ```
 
 `BaseMapper` 还提供 `count`、`exists`、`page`、`insert`、`updateById`、`update`
-与删除操作。
+与删除操作。没有条件的 `delete` 和 `update` 会在执行前拒绝；确认要处理每一行时使用
+`deleteAll()` 或 `updateAll(...)`。`DefaultSqlExecutor.setAllowsUnqualifiedWrites(true)` 可恢复旧行为。
+
+`dsl.update(table, ...)` 和 `dsl.delete(table, ...)` 使用传入的表及别名。集合版
+`insert` 和 `updateById` 保留迭代顺序，默认每次最多处理 512 条请求，可通过
+`setWriteBatchSize` 调整。内置 JDBC 执行器
+仅合并拦截后 SQL 相同的相邻请求。驱动返回 `SUCCESS_NO_INFO` 时，每条成功语句按 1 计。
+同一批次内的参数数组长度必须一致。空值请显式传入 `null`，不要省略对应位置。
+
+**批量执行不等于事务。** 自动提交时，后续失败不会撤销已提交的写入。纯 JDBC 场景下，
+可以显式将多批写入放入同一个事务：
+
+```java
+var executor = new DefaultSqlExecutor(dataSource);
+var dsl = new DSLContext(executor);
+int rows = executor.inTransaction(() -> dsl.insert(users));
+```
+
+使用初始开启自动提交的连接。回调在当前线程中通过同一个执行器访问数据库，正常返回时提交，
+异常传出时回滚，不支持嵌套。Spring 和 Quarkus 适配器请使用框架的 `@Transactional`，
+不调用本地 `inTransaction`。
 
 ### 2. `DSLContext.from(table)` 实体查询
 
@@ -316,6 +363,34 @@ boolean anyAdults = dsl.from(UserTable.TABLE)
         .where(UserTable.TABLE.age.ge(18))
         .exists();
 ```
+
+`count()` 忽略最外层的 `LIMIT`、`OFFSET` 和 `FETCH`，保留子查询中的分页；分组查询统计分组数。
+`exists()` 则判断应用 `limit` 和偏移量后是否有结果行。`limit(0)` 返回 `false`；
+无分组的 `SELECT COUNT(*)` 即使计数为 0 也返回一行，因此 `exists()` 为 `true`。
+要检查有无匹配的实体，请使用 `dsl.from(table).where(...).exists()`。
+`page()` 不能与 `limit()` 混用。XML 或拦截器生成的 SQL 已有外层分页时，默认分页器会在查询前报错。
+只需要当前页、不需要总数时使用 `slice(current, size)`，返回的 `total` 为 `null`。
+`seek(lastId, size)` 按主键向后取下一批，不执行计数查询。
+超过 1000 个值的 `IN` / `NOT IN` 会拆成由 `OR` 或 `AND` 连接的多段条件。
+内置方言支持 64 位分页偏移量。自定义分页渲染器请直接绑定 `PageClause.offsetValue()`；
+自定义 `SqlGenerator` 如使用独立方言注册表，应通过 `dialect(DbType)` 返回同一方言，供分页和计数使用。
+H2 的 `DISTINCT`、`GROUP BY` 等包装计数允许投影中出现同名列。内置 JDBC 执行器仅在无法确定
+通配符展开列数时预编译原查询以获取列数，不读取数据行。
+
+`one()` 没有结果时返回 `null`，检测到第二行即抛出异常。实体与投影查询均支持
+`fetchSize(1000).forEach(handler)`：内置 JDBC 执行器在连接打开期间按顺序同步回调，不收集
+`List`。回调抛出异常时停止迭代、释放 JDBC 资源并原样抛出回调异常（包括 `SQLException`）。
+自定义 `SqlExecutor` 必须自行实现
+`forEach`，接口不会回退到 `selectList`。
+
+使用 `TypeRef<Map<String, Long>>` 等带类型的投影时，JDBC 执行器按声明的值类型转换每一列。
+目标为 `Number` 时保留驱动返回的数值类型（如 `Long`、`BigDecimal`），不统一转为浮点数。
+原始 `Map` 保留驱动返回的值。SQL `NULL` 映射到基本类型时使用 Java 默认值，包装类型保留 `null`。
+映射到 `char` 或 `Character` 时，非空值必须恰好包含一个 Java `char`，不会截取多字符文本的首字符。
+
+`fetchSize` 只为 `forEach` 提供取数提示，不限制结果行数；不设置时沿用驱动默认值。
+驱动是否分批取数取决于配置，例如 PostgreSQL 通常需要在关闭自动提交的事务中使用，
+MySQL Connector/J 通常需要启用 `useCursorFetch=true`。`fetchSize` 不改变事务设置。
 
 ### 3. `DSLContext.query(resultType)` 投影查询
 
@@ -564,14 +639,21 @@ try (StreamingExcelWorkbook workbook = KyraExcel.stream(Path.of("large-report.xl
             Cell.text("Id").style(Style.bold()),
             Cell.text("Name").style(Style.bold()));
 
-    while (source.hasNext()) {
-        ReportRow item = source.next();
-        sheet.row(
-                Cell.number(item.id()),
-                Cell.text(item.name()));
-    }
+    dsl.from(UserTable.TABLE)
+            .orderBy(UserTable.TABLE.id.asc())
+            .fetchSize(1000)
+            .forEach(user -> sheet.row(
+                    Cell.text(user.getId().toString()),
+                    Cell.text(user.getName())));
 }
 ```
+
+以上示例结合 `kyra-orm` 使用，`kyra-excel` 本身不依赖 ORM。长编号建议写成文本，避免
+Excel 打开时按数值精度舍入。单张表最多 1,048,576 行（含表头）。关闭工作簿会完成 ZIP 并关闭输出流。
+
+可运行 `bash gradlew :kyra-excel:streamingReportStress` 在 64 MiB 堆上验证本地 XML 读取（72 MiB 空白填充、单个单元格），并生成和校验 1,024 列长文本宽行及 100 万行模拟数据。该任务不访问数据库，也不随常规测试运行。
+
+流式行在添加单元格时记录样式，之后复用 `Cell` 并修改样式不会影响已添加的单元格。宽行的 XML 按单元格分批送入编码缓冲区，无需拼接整行 XML。
 
 流式工作表只能向前写入：工作表必须依次创建，列宽需在第一行之前配置；开始下一行后，上一行不可再修改。样式、列宽、行高、跳列、公式和合并区域均受支持。内存主要取决于当前行、有界写入批次、样式和合并区域数量，而不是总行数。批次按字节而非行数或时间触发，避免行大小差异和频繁 `flush()`。`KyraExcel.stream(outputStream)` 可直接写入 HTTP 响应流。
 
@@ -586,7 +668,38 @@ String numberFormat = sheet.cell("B2").style().numberFormat();
 String formula = sheet.cell("E2").formula().orElse(null);
 ```
 
-也可以通过 `KyraExcel.read(inputStream)` 从任意 `InputStream` 读取。
+本地文件建议用 `KyraExcel.open(path)`，直接从所需 ZIP 条目的解压流解析 XML，不额外缓存整张工作表的字节，也不加载内嵌图片。
+`KyraExcel.read(inputStream)` 可读取任意输入流，此时会先缓存解压后的条目。两种方式仍在内存中构建 XML 树和工作簿，不是逐行流式读取。
+逐行读取使用 `KyraExcel.readRows(path)` 或 `readRows(inputStream)`：回调可提前返回，文件按 ZIP 条目直接解析，
+输入流只把所选工作表落成临时文件，不保留图片和其他未用条目。
+
+导入时按 XML 命名空间识别工作表关系，并根据关系定位共享字符串和样式。
+缺失工作表数据、无效共享字符串索引或非法布尔值会报错。保存时沿用原工作簿的
+1900 或 1904 日期系统，新增 `Cell.date` 和 `Cell.datetime` 也按该系统编码。合并区域内
+无样式、无内容的占位格不会创建 `ExcelCell` 对象。取消合并后，仅由该合并区域占用的行不再影响
+`row()` 的追加位置。导入时省略行号可按单元格坐标推断，重复或冲突的坐标会报错。
+
+另存时保留工作表的 `hidden`、`veryHidden` 状态以及显式隐藏的行和列。整段列宽按区间保存，
+不会为每一列创建单独记录。只选中原活动工作表；
+若它已隐藏或索引越界，则选中第一张可见工作表。工作簿没有可见工作表或工作表状态无效时，导入会报错。
+
+默认读取仍返回 `Long` / `Double`，超出 `Long` 范围的整数返回字符串。导入金额或长整数时，
+可用 `KyraExcel.open(path, NumberReadMode.EXACT)` 或 `KyraExcel.read(inputStream, NumberReadMode.EXACT)`。
+精确模式将整数读为 `BigInteger`，将小数和科学记数法读为 `BigDecimal`，也适用于公式的数值缓存。
+即使默认模式将大整数显示为字符串，未改写的数值单元格在保存和计算 `SUM` 时仍保留原始数值。
+精度以 XLSX 文件实际保存的内容为准，无法恢复其他软件已舍入的数字。
+
+普通工作簿按去除首尾空格、不区分大小写的名称查找工作表，重复调用 `sheet()` 返回同一张表。
+流式工作簿只能新建工作表，因此拒绝重名。两种写入方式都会保留文本中的控制字符和换行，
+并拒绝 `NaN` 和正负无穷作为数值或公式缓存。创建 `Cell` 或直接赋值时，会将 `AtomicLong` 等可变数值按其十进制文本保存为快照。
+
+导入时按相对位置将 A1 格式的共享公式展开为独立公式，保留绝对引用。未编辑数据时，
+重新保存会保留数值、字符串、布尔值和错误值等公式缓存。
+ISO 日期单元格（`t="d"`）读为字符串，未改写时保留日期类型。涉及这类日期或错误值的 `SUM` 在缓存失效后交给 Excel 重算。
+普通工作簿保存时可计算同一工作表内的 `SUM(A1:B2)` 及其嵌套依赖。同一列中逐行扩展的累计求和（如 `SUM($A$1:A2)`、`SUM($A$1:A3)`）复用本次保存已算出的部分，只累加新增行。
+编辑数据、新建工作表、合并或取消合并单元格后，
+从文件读入的公式缓存会失效，包括其他工作表中的跨表引用；不支持的公式和循环引用交给 Excel 打开时重算。
+显式传入的 `Cell.formula(formula, cachedValue)` 优先。流式写入不回读历史行，需要缓存时请显式传入。
 
 ### 单元格工厂
 
@@ -626,10 +739,11 @@ sheet.cell("B2").numberFormat("#,##0.00");
 
 ### 行、列与合并
 
-- `sheet.row()` 追加下一行；`sheet.row(index)` / `sheet.row("A3")` 定位指定行。
+- `sheet.row()` 总是在最后一个已用行之后追加，重新打开工作簿后也一样。读取或修改已有行请使用 `sheet.row(0)`（首行）或 `sheet.row("A3")`（第三行）。
 - `row.cell(Cell...)` 从左到右写入单元格；`row.skip([count])` 留出空位。
 - `sheet.width(col, w)` / `sheet.height(rowIndex, h)` 设置列宽与行高。
-- `sheet.merge("A1:B1")` / `sheet.unmerge(...)` 管理合并区域。
+- `sheet.merge("A1:B1")` / `sheet.unmerge(...)` 管理合并区域。重复合并同一区域不会生效；不同区域不能共享单元格，导入时也会检查。
+- 合并区域仅保留左上角单元格的值。流式写入时请在写出合并区域的首行前声明合并，已经写出的行不能回改。
 
 ## Quarkus 集成
 
@@ -717,6 +831,7 @@ User user = dsl.from(Tables.get(User.class))
 
 - 单条查询 `selectById`
 - 范围查询 `selectByAgeRange`
+- 相同的 H2 查询读取 1,000 行：`list()` 与 `forEach()` 的分配量对比
 - 单条写入 `insertOne`
 - 单条更新 `updateById`
 - 单条删除 `deleteById`
@@ -731,6 +846,13 @@ User user = dsl.from(Tables.get(User.class))
 
 ```bash
 ./gradlew :simple:jmh
+```
+
+只比较 ORM 逐行读取和 JSON 输出路径（查看 `gc.alloc.rate.norm`，单位为每次操作分配的字节数）：
+
+```bash
+bash gradlew :simple:jmh --args='SimpleMapperPerformanceBenchmark.kyraReadAll.* -prof gc'
+bash gradlew :kyra-json:jmh '-PjmhArgs=JsonArrayCollectionBenchmark.kyraIntList.* -prof gc'
 ```
 
 只看 `Kyra` / `MyBatis-Plus` / `jOOQ` / `Jimmer` 对比：

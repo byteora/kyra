@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "org.byteora"
-version = "1.1.2"
+version = "1.2.0"
 
 allprojects {
     description = when (name) {
@@ -31,8 +31,8 @@ subprojects {
         mavenCentral()
     }
 
-    tasks.withType<JavaCompile>().configureEach {
-        options.encoding = "UTF-8"
+    pluginManager.withPlugin("java-library") {
+        apply(from = rootProject.file("gradle/java-conventions.gradle.kts"))
     }
 
     if (name == "simple") {

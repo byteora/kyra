@@ -2,19 +2,10 @@ plugins {
     id("java-library")
 }
 
-java {
-    toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
-    }
-    withSourcesJar()
-}
-
-dependencies {
-    testImplementation(platform("org.junit:junit-bom:5.10.0"))
-    testImplementation("org.junit.jupiter:junit-jupiter")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-}
-
-tasks.test {
-    useJUnitPlatform()
+tasks.register<JavaExec>("streamingReportStress") {
+    group = "verification"
+    description = "Write and verify one million XLSX rows with a 64 MiB heap"
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("org.byteora.kyra.excel.StreamingReportStress")
+    maxHeapSize = "64m"
 }

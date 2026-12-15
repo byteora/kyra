@@ -14,15 +14,87 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 public class DynamicSqlRendererTest {
     @BeforeAll
     static void installReflector() {
         ReflectorRegistry.clear();
         ReflectorRegistry.register(User.class, GeneratedReflectors.load(User.class));
+    }
+
+    @Test
+    void trimMatchesWholeWordsAndPunctuationOnly() {
+        for (String field : List.of("order_id", "organization_id", "android_version", "or$code", "color")) {
+            var node = SqlNodes.trim("WHERE", null, new String[]{"AND", "OR"}, new String[]{"OR"},
+                    SqlNodes.text(field));
+            assertEquals("WHERE " + field, DynamicSqlRenderer.render(node, Map.of()).getSql());
+        }
+        var where = SqlNodes.trim("WHERE", null, new String[]{"AND", "OR"}, new String[0],
+                SqlNodes.text("aNd(order_id = #{id})"));
+        assertEquals("WHERE (order_id = ?)", DynamicSqlRenderer.render(where, Map.of("id", 1)).getSql());
+        var set = SqlNodes.trim("SET", null, new String[0], new String[]{","}, SqlNodes.text("amount = #{n},"));
+        assertEquals("SET amount = ?", DynamicSqlRenderer.render(set, Map.of("n", 1)).getSql());
+    }
+
+    @Test
+    void topLevelRebindingKeepsEarlierPlaceholdersAndNestedPaths() {
+        var root = SqlNodes.mixed(
+                SqlNodes.text("select #{n}, #{user.name}, "),
+                SqlNodes.bind("n", "n + 1"),
+                SqlNodes.bind("user", "other"),
+                SqlNodes.text("#{n}, #{user.name}, "),
+                SqlNodes.bind("n", "n + 1"),
+                SqlNodes.bind("user", "null"),
+                SqlNodes.text("#{n}, #{user.name}"));
+        var bound = DynamicSqlRenderer.render(root, Map.of("n", 2, "user", Map.of("name", "before"),
+                "other", Map.of("name", "after")));
+        assertEquals("select ?, ?, ?, ?, ?, ?", bound.getSql());
+        assertArrayEquals(new Object[]{2, "before", 3L, "after", 4L, null}, DynamicSqlArgumentResolver.resolve(bound));
+    }
+
+    @Test
+    void filteredArrayLoopRetainsOnlyValuesActuallyBoundToJdbc() {
+        int[] input = new int[1000];
+        input[999] = 42;
+        var root = SqlNodes.foreach("items", "value", "index", "(", ")", ",",
+                SqlNodes.ifNode("value > 0", SqlNodes.text("#{value}, #{value}")));
+        var bound = DynamicSqlRenderer.render(root, Map.of("items", input));
+        assertArrayEquals(new Object[]{42, 42}, DynamicSqlArgumentResolver.resolve(bound));
+        assertEquals(2, bound.getValues().size(), "original array plus one captured value");
+    }
+
+    @Test
+    void foreachBindCapturesEachValueWithoutOverwritingOuterBindings() {
+        var root = SqlNodes.mixed(SqlNodes.text("#{pattern}, "),
+                SqlNodes.foreach("items", "name", "idx", "(", ")", ", ", SqlNodes.mixed(
+                        SqlNodes.bind("pattern", "'%' + name + '%'"),
+                        SqlNodes.text("#{idx}, #{pattern}"),
+                        SqlNodes.bind("pattern", "name"),
+                        SqlNodes.text(", #{pattern}"))),
+                SqlNodes.text(", #{pattern}"));
+        var bound = DynamicSqlRenderer.render(root, Map.of("items", List.of("foo", "bar"), "pattern", "outside"));
+        assertArrayEquals(new Object[]{"outside", 0, "%foo%", "foo", 1, "%bar%", "bar", "outside"},
+                DynamicSqlArgumentResolver.resolve(bound));
+    }
+
+    @Test
+    void nestedForeachRestoresShadowedBindingsAndSkipsEmptyFragments() {
+        var root = SqlNodes.foreach("groups", "group", null, "(", ")", ", ", SqlNodes.mixed(
+                SqlNodes.bind("name", "group.name"),
+                SqlNodes.text("#{name}, "),
+                SqlNodes.foreach("group.items", "item", null, "(", ")", ", ", SqlNodes.mixed(
+                        SqlNodes.bind("name", "item"),
+                        SqlNodes.ifNode("name != null", SqlNodes.text("#{name}")))),
+                SqlNodes.text(", #{name}")));
+        var group = Map.of("name", "outer", "items", java.util.Arrays.asList(null, "a", null, "b"));
+        var bound = DynamicSqlRenderer.render(root, Map.of("groups", List.of(group)));
+        assertEquals("(?, (?, ?), ?)", bound.getSql());
+        assertArrayEquals(new Object[]{"outer", "a", "b", "outer"}, DynamicSqlArgumentResolver.resolve(bound));
     }
 
     @Test
@@ -177,6 +249,20 @@ public class DynamicSqlRendererTest {
         assertEquals("select * from user where id = ?", second.getSql());
         assertArrayEquals(new Object[]{1L}, DynamicSqlArgumentResolver.resolve(first));
         assertArrayEquals(new Object[]{2L}, DynamicSqlArgumentResolver.resolve(second));
+    }
+
+    @Test
+    void quotedDollarTextDoesNotDisableStaticTemplateReuse() {
+        var root = SqlNodes.mixed(SqlNodes.text("select '${literal}', "),
+                SqlNodes.mixed(SqlNodes.text("#{id} /* ${ignored} */")));
+        var results = IntStream.range(0, 128).parallel()
+                .mapToObj(id -> DynamicSqlRenderer.render(root, Map.of("id", (Object) id))).toList();
+        for (int i = 0; i < results.size(); i++) {
+            var sql = results.get(i);
+            assertEquals("select '${literal}', ? /* ${ignored} */", sql.getSql());
+            assertSame(results.getFirst().getBindings(), sql.getBindings());
+            assertArrayEquals(new Object[]{i}, DynamicSqlArgumentResolver.resolve(sql));
+        }
     }
 
     @Test

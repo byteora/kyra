@@ -16,4 +16,10 @@ public interface SqlPagingSupport {
     }
 
     long count(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args);
+
+    /** One page without a count query. {@code total} is null. */
+    default <T> Page<T> slice(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args,
+                              Paging paging, Type elementType) {
+        throw new SqlExecutorException("slice is not supported by " + getClass().getName());
+    }
 }

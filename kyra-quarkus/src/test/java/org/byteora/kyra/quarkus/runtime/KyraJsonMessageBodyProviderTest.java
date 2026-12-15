@@ -45,7 +45,7 @@ public class KyraJsonMessageBodyProviderTest {
                 NO_ANNOTATIONS,
                 MediaType.APPLICATION_JSON_TYPE,
                 new MultivaluedHashMap<>(),
-                new ByteArrayInputStream("[{\"name\":\"quarkus\",\"age\":12}]".getBytes(StandardCharsets.UTF_8))
+                requestStream("[{\"name\":\"quarkus\",\"age\":12}]")
         );
 
         assertEquals(1, users.size());
@@ -54,11 +54,16 @@ public class KyraJsonMessageBodyProviderTest {
     }
 
     @Test
-    void shouldWriteJsonResponseBody() {
+    void shouldWriteJsonResponseBodyWithoutClosingStream() {
         JsonUser user = new JsonUser();
         user.name = "quarkus";
         user.age = 12;
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ByteArrayOutputStream output = new ByteArrayOutputStream() {
+            @Override
+            public void close() {
+                throw new AssertionError("Quarkus owns the response stream");
+            }
+        };
 
         provider.writeTo(user, JsonUser.class, JsonUser.class, NO_ANNOTATIONS,
                 MediaType.APPLICATION_JSON_TYPE, new MultivaluedHashMap<>(), output);
@@ -76,8 +81,22 @@ public class KyraJsonMessageBodyProviderTest {
                 NO_ANNOTATIONS,
                 MediaType.APPLICATION_JSON_TYPE,
                 new MultivaluedHashMap<>(),
-                new ByteArrayInputStream("{invalid}".getBytes(StandardCharsets.UTF_8))
+                requestStream("{invalid}")
         ));
+    }
+
+    private static ByteArrayInputStream requestStream(String json) {
+        return new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public byte[] readAllBytes() {
+                throw new AssertionError("Request must be parsed from the stream");
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("Quarkus owns the request stream");
+            }
+        };
     }
 
     @SuppressWarnings("unchecked")

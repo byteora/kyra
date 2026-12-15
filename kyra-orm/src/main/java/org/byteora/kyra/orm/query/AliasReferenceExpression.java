@@ -1,7 +1,6 @@
 package org.byteora.kyra.orm.query;
 
 import org.byteora.kyra.orm.runtime.dialect.RenderContext;
-import org.byteora.kyra.orm.runtime.dialect.SqlDialects;
 
 final class AliasReferenceExpression implements SqlExpression {
     private final String alias;
@@ -12,6 +11,6 @@ final class AliasReferenceExpression implements SqlExpression {
 
     @Override
     public void appendTo(RenderContext context) {
-        context.sql().append(SqlDialects.identifiers(context.dialect().dbType()).quote(alias));
+        context.sql().append(context.dialect().identifiers().quote(alias));
     }
 }

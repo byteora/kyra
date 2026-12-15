@@ -84,6 +84,15 @@ public final class DSLContext {
         return withTableMapper(table, mapper -> mapper.delete(whereWrapper));
     }
 
+    public <T> int deleteAll(Table<T> table) {
+        return withTableMapper(table, BaseMapperImpl::deleteAll);
+    }
+
+    public <T> int updateAll(Table<T> table, UpdateWrapper updateWrapper) {
+        Objects.requireNonNull(updateWrapper, "updateWrapper");
+        return withTableMapper(table, mapper -> mapper.updateAll(updateWrapper));
+    }
+
     private <T, R> R withMapper(T entity, Function<BaseMapperImpl<T>, R> action) {
         if (entity == null) {
             throw new SqlExecutorException("Entity must not be null");
@@ -99,7 +108,7 @@ public final class DSLContext {
 
     private <T, R> R withTableMapper(Table<T> table, Function<BaseMapperImpl<T>, R> action) {
         Objects.requireNonNull(table, "table");
-        BaseMapperImpl<T> mapper = new BaseMapperImpl<>(sqlExecutor, table.type());
+        BaseMapperImpl<T> mapper = new BaseMapperImpl<>(sqlExecutor, table);
         return action.apply(mapper);
     }
 }

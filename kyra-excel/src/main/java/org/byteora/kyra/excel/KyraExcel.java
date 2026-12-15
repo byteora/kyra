@@ -15,12 +15,30 @@ public final class KyraExcel {
         return new ExcelWorkbook();
     }
 
+    /** Opens an XLSX file using {@link NumberReadMode#DEFAULT}. */
     public static ExcelWorkbook open(Path path) throws IOException {
-        return XlsxReader.read(path);
+        return open(path, NumberReadMode.DEFAULT);
     }
 
+    /**
+     * Opens an XLSX file with the given numeric conversion for all sheets.
+     * Use {@link NumberReadMode#EXACT} to retain the precision stored in the file.
+     */
+    public static ExcelWorkbook open(Path path, NumberReadMode numberMode) throws IOException {
+        return XlsxReader.read(path, Objects.requireNonNull(numberMode, "numberMode"));
+    }
+
+    /** Reads and closes an XLSX stream using {@link NumberReadMode#DEFAULT}. */
     public static ExcelWorkbook read(InputStream inputStream) throws IOException {
-        return XlsxReader.read(inputStream);
+        return read(inputStream, NumberReadMode.DEFAULT);
+    }
+
+    /**
+     * Reads and closes an XLSX stream with the given numeric conversion for all sheets.
+     * Use {@link NumberReadMode#EXACT} to retain the precision stored in the stream.
+     */
+    public static ExcelWorkbook read(InputStream inputStream, NumberReadMode numberMode) throws IOException {
+        return XlsxReader.read(inputStream, Objects.requireNonNull(numberMode, "numberMode"));
     }
 
     public static StreamingExcelWorkbook stream(OutputStream outputStream) {
@@ -34,5 +52,15 @@ public final class KyraExcel {
             Files.createDirectories(parent);
         }
         return stream(Files.newOutputStream(path));
+    }
+
+    /** Reads worksheet rows directly from a file, without building a DOM. */
+    public static StreamingExcelReader readRows(Path path) throws IOException {
+        return StreamingExcelReader.open(path);
+    }
+
+    /** Reads worksheet rows from a stream. Only the selected sheet is retained, on disk if needed. */
+    public static StreamingExcelReader readRows(InputStream inputStream) throws IOException {
+        return StreamingExcelReader.read(inputStream);
     }
 }

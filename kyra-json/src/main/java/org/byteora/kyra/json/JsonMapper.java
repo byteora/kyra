@@ -1,6 +1,7 @@
 package org.byteora.kyra.json;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +29,7 @@ public interface JsonMapper {
     default void writeTo(OutputStream out, Object value) {
         try {
             out.write(toBytes(value));
+            out.flush();
         } catch (IOException ex) {
             throw new JsonException("Failed to write JSON", ex);
         }
@@ -56,6 +58,22 @@ public interface JsonMapper {
 
     default <T> T fromBytes(byte[] json, org.byteora.kyra.core.TypeRef<T> type) {
         return fromBytes(json, type.type());
+    }
+
+    /**
+     * Reads a single JSON document without closing the caller's stream. The built-in mapper
+     * parses incrementally; existing implementations fall back to their byte-array reader.
+     */
+    default <T> T readFrom(InputStream in, Type type) throws IOException {
+        return fromBytes(in.readAllBytes(), type);
+    }
+
+    default <T> T readFrom(InputStream in, Class<T> type) throws IOException {
+        return readFrom(in, (Type) type);
+    }
+
+    default <T> T readFrom(InputStream in, org.byteora.kyra.core.TypeRef<T> type) throws IOException {
+        return readFrom(in, type.type());
     }
 
     interface Builder {

@@ -2,6 +2,7 @@ package org.byteora.kyra.spring.boot.autoconfigure;
 
 import org.byteora.kyra.json.JsonException;
 import org.byteora.kyra.json.JsonMapper;
+import org.springframework.core.GenericTypeResolver;
 import org.springframework.http.HttpInputMessage;
 import org.springframework.http.HttpOutputMessage;
 import org.springframework.http.MediaType;
@@ -30,7 +31,8 @@ public final class KyraJsonHttpMessageConverter extends AbstractGenericHttpMessa
     @Override
     public Object read(Type type, Class<?> contextClass, HttpInputMessage inputMessage) throws IOException, HttpMessageNotReadableException {
         try {
-            return jsonMapper.fromBytes(inputMessage.getBody().readAllBytes(), type);
+            Type target = GenericTypeResolver.resolveType(type, contextClass);
+            return jsonMapper.readFrom(inputMessage.getBody(), target);
         } catch (JsonException ex) {
             throw new HttpMessageNotReadableException(ex.getMessage(), ex, inputMessage);
         }
@@ -44,7 +46,7 @@ public final class KyraJsonHttpMessageConverter extends AbstractGenericHttpMessa
     @Override
     protected void writeInternal(Object value, Type type, HttpOutputMessage outputMessage) throws IOException, HttpMessageNotWritableException {
         try {
-            outputMessage.getBody().write(jsonMapper.toBytes(value));
+            jsonMapper.writeTo(outputMessage.getBody(), value);
         } catch (JsonException ex) {
             throw new HttpMessageNotWritableException(ex.getMessage(), ex);
         }

@@ -1,0 +1,11 @@
+[versions]
+jmh = "1.37"
+
+[libraries]
+asm = "org.ow2.asm:asm:9.9.1"
+h2 = "com.h2database:h2:2.2.224"
+sqlite = "org.xerial:sqlite-jdbc:3.47.2.0"
+jmh-core = { module = "org.openjdk.jmh:jmh-core", version.ref = "jmh" }
+jmh-processor = { module = "org.openjdk.jmh:jmh-generator-annprocess", version.ref = "jmh" }
+junit-bom = "org.junit:junit-bom:5.10.0"
+lombok = "org.projectlombok:lombok:1.18.44"

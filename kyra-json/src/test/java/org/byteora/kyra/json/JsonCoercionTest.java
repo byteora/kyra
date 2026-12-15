@@ -29,6 +29,22 @@ public class JsonCoercionTest {
     private final JsonMapper mapper = JsonMapper.builder().build();
 
     @Test
+    void rejectsMultiCharacterValuesRatherThanTruncatingOrSplittingSurrogatePairs() {
+        for (String literal : new String[]{"\"abc\"", "\"🚀\"", "123", "true"}) {
+            assertThrows(JsonException.class, () -> mapper.fromJson(literal, Character.class));
+            var field = assertThrows(JsonException.class,
+                    () -> mapper.fromJson("{\"c\":" + literal + "}", Scalars.class));
+            assertEquals(true, field.getMessage().contains("Scalars.c"));
+            var array = assertThrows(JsonException.class,
+                    () -> mapper.fromJson("[\"A\"," + literal + "]", char[].class));
+            assertEquals(true, array.getMessage().contains("[1]"));
+        }
+        assertEquals('字', mapper.fromJson("\"字\"", char.class));
+        assertEquals('\0', mapper.fromJson("\"\"", char.class));
+        assertEquals(null, mapper.fromJson("\"\"", Character.class));
+    }
+
+    @Test
     void coercesNumericStringsToNumbers() {
         String json = "{\"b\":\"1\",\"s\":\"2\",\"i\":\"3\",\"l\":\"4\","
                 + "\"f\":\"1.5\",\"d\":\"2.5\",\"bigInt\":\"123\",\"bigDec\":\"1.25\"}";

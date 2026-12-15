@@ -2,9 +2,6 @@ package org.byteora.kyra.processor;
 
 import org.byteora.kyra.core.annotation.Reflect;
 import org.byteora.kyra.core.runtime.GeneratedNames;
-import org.objectweb.asm.ClassWriter;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
 
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.Filer;
@@ -206,59 +203,9 @@ public class KyraProcessor extends AbstractProcessor {
         JavaFileObject fileObject = filer.createClassFile(installerTypeName,
                 reflectSpecs.values().stream().map(ReflectSpec::typeElement).toArray(Element[]::new));
         try (OutputStream outputStream = fileObject.openOutputStream()) {
-            outputStream.write(buildReflectorInstallerClass(installerTypeName, reflectorIndexStore.reflectors()));
+            outputStream.write(ReflectorInstallerGenerator.generate(
+                    installerTypeName, reflectorIndexStore.reflectors(), elements));
         }
-    }
-
-    private byte[] buildReflectorInstallerClass(
-            String installerTypeName,
-            List<ReflectorIndexStore.ReflectorRegistration> registrations
-    ) {
-        String classInternalName = AsmUtils.internalName(installerTypeName);
-        ClassWriter classWriter = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
-        classWriter.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, classInternalName, null,
-                "java/lang/Object", new String[]{"org/byteora/kyra/core/runtime/ReflectorInstaller"});
-        writeNoArgConstructor(classWriter);
-        MethodVisitor methodVisitor = classWriter.visitMethod(Opcodes.ACC_PUBLIC, "install", "()V", null, null);
-        methodVisitor.visitCode();
-        for (ReflectorIndexStore.ReflectorRegistration registration : registrations) {
-            emitReflectorRegistration(methodVisitor, registration);
-        }
-        methodVisitor.visitInsn(Opcodes.RETURN);
-        methodVisitor.visitMaxs(0, 0);
-        methodVisitor.visitEnd();
-        classWriter.visitEnd();
-        return classWriter.toByteArray();
-    }
-
-    private void writeNoArgConstructor(ClassWriter classWriter) {
-        MethodVisitor methodVisitor = classWriter.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
-        methodVisitor.visitCode();
-        methodVisitor.visitVarInsn(Opcodes.ALOAD, 0);
-        methodVisitor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
-        methodVisitor.visitInsn(Opcodes.RETURN);
-        methodVisitor.visitMaxs(0, 0);
-        methodVisitor.visitEnd();
-    }
-
-    private void emitReflectorRegistration(
-            MethodVisitor methodVisitor,
-            ReflectorIndexStore.ReflectorRegistration registration
-    ) {
-        TypeElement type = elements.getTypeElement(registration.typeName());
-        String typeInternalName = type == null
-                ? AsmUtils.internalName(registration.typeName())
-                : AsmUtils.internalName(type);
-        methodVisitor.visitLdcInsn(org.objectweb.asm.Type.getObjectType(typeInternalName));
-        String reflectorInternalName = AsmUtils.internalName(registration.reflectorTypeName());
-        methodVisitor.visitTypeInsn(Opcodes.NEW, reflectorInternalName);
-        methodVisitor.visitInsn(Opcodes.DUP);
-        methodVisitor.visitMethodInsn(Opcodes.INVOKESPECIAL, reflectorInternalName, "<init>", "()V", false);
-        methodVisitor.visitMethodInsn(Opcodes.INVOKESTATIC,
-                "org/byteora/kyra/core/runtime/ReflectorRegistry",
-                "register",
-                "(Ljava/lang/Class;Lorg/byteora/kyra/core/runtime/Reflector;)V",
-                false);
     }
 
     private String aggregateReflectorInstallerTypeName() {

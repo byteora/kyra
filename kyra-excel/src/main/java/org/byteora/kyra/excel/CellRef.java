@@ -1,7 +1,5 @@
 package org.byteora.kyra.excel;
 
-import java.util.Locale;
-
 record CellRef(int row, int column) {
     static final int MAX_ROW = 1_048_576;
     static final int MAX_COLUMN = 16_384;
@@ -18,27 +16,25 @@ record CellRef(int row, int column) {
         if (reference == null || reference.isBlank()) {
             throw new IllegalArgumentException("Cell reference must not be empty");
         }
-        String value = reference.trim().toUpperCase(Locale.ROOT);
+        String value = reference.trim();
         int split = 0;
-        while (split < value.length() && Character.isLetter(value.charAt(split))) {
+        while (split < value.length() && isColumnLetter(value.charAt(split))) {
             split++;
         }
-        if (split == 0 || split == value.length()) {
+        if (split == value.length()) {
             throw new IllegalArgumentException("Invalid cell reference: " + reference);
         }
-        int column = 0;
-        for (int i = 0; i < split; i++) {
+        int column = columnNumber(value, split);
+        // Integer.parseInt also accepts a leading '+' and non-ASCII digits. In a
+        // formula this would make SUM(A+1) look like a reference to A1.
+        int row = 0;
+        for (int i = split; i < value.length(); i++) {
             char ch = value.charAt(i);
-            if (ch < 'A' || ch > 'Z') {
+            if (ch < '0' || ch > '9') {
                 throw new IllegalArgumentException("Invalid cell reference: " + reference);
             }
-            column = column * 26 + ch - 'A' + 1;
-        }
-        int row;
-        try {
-            row = Integer.parseInt(value.substring(split));
-        } catch (NumberFormatException ex) {
-            throw new IllegalArgumentException("Invalid cell reference: " + reference, ex);
+            row = row * 10 + ch - '0';
+            if (row > MAX_ROW) throw new IllegalArgumentException("Row is outside xlsx bounds: " + reference);
         }
         return new CellRef(row, column);
     }
@@ -47,17 +43,28 @@ record CellRef(int row, int column) {
         if (reference == null || reference.isBlank()) {
             throw new IllegalArgumentException("Column reference must not be empty");
         }
-        String value = reference.trim().toUpperCase(Locale.ROOT);
-        if (Character.isDigit(value.charAt(value.length() - 1))) {
+        String value = reference.trim();
+        if (!value.isEmpty() && Character.isDigit(value.charAt(value.length() - 1))) {
             return parse(value).column();
         }
+        return columnNumber(value, value.length());
+    }
+
+    private static boolean isColumnLetter(char ch) {
+        return ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z';
+    }
+
+    private static int columnNumber(String value, int length) {
+        if (length < 1 || length > 3) {
+            throw new IllegalArgumentException("Invalid column reference: " + value);
+        }
         int column = 0;
-        for (int i = 0; i < value.length(); i++) {
+        for (int i = 0; i < length; i++) {
             char ch = value.charAt(i);
-            if (ch < 'A' || ch > 'Z') {
-                throw new IllegalArgumentException("Invalid column reference: " + reference);
+            if (!isColumnLetter(ch)) {
+                throw new IllegalArgumentException("Invalid column reference: " + value);
             }
-            column = column * 26 + ch - 'A' + 1;
+            column = column * 26 + Character.toUpperCase(ch) - 'A' + 1;
         }
         requireValid(1, column);
         return column;
@@ -65,14 +72,32 @@ record CellRef(int row, int column) {
 
     static String toReference(int row, int column) {
         requireValid(row, column);
-        StringBuilder letters = new StringBuilder();
-        int current = column;
-        while (current > 0) {
-            current--;
-            letters.append((char) ('A' + current % 26));
-            current /= 26;
+        StringBuilder reference = new StringBuilder();
+        appendReference(reference, row, column);
+        return reference.toString();
+    }
+
+    static void appendReference(StringBuilder xml, int row, int column) {
+        appendColumn(xml, column);
+        xml.append(row);
+    }
+
+    private static void appendColumn(StringBuilder xml, int column) {
+        if (column > 26) appendColumn(xml, (column - 1) / 26);
+        xml.append((char) ('A' + (column - 1) % 26));
+    }
+
+    static void requireSpace(int nextColumn, int count) {
+        if (count > MAX_COLUMN - nextColumn + 1) {
+            throw new IllegalArgumentException("Cells would exceed xlsx column limit: " + MAX_COLUMN);
         }
-        return letters.reverse().append(row).toString();
+    }
+
+    static int skipColumns(int nextColumn, int count) {
+        if (count < 0 || count > MAX_COLUMN - nextColumn) {
+            throw new IllegalArgumentException("Invalid column skip: " + count);
+        }
+        return nextColumn + count;
     }
 
     static void requireValid(int row, int column) {

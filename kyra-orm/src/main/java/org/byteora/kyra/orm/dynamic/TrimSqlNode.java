@@ -1,7 +1,8 @@
 package org.byteora.kyra.orm.dynamic;
 
+import org.byteora.kyra.orm.runtime.internal.SqlText;
+
 import java.util.List;
-import java.util.Locale;
 
 public final class TrimSqlNode implements DynamicSqlNode {
     private final String prefix;
@@ -41,46 +42,62 @@ public final class TrimSqlNode implements DynamicSqlNode {
     @Override
     public String render(DynamicSqlContext context) {
         String body = contents.render(context).trim();
-        if (body.isEmpty()) {
-            return "";
-        }
-        body = removePrefixOverrides(body, prefixOverrides);
-        body = removeSuffixOverrides(body, suffixOverrides);
-        if (body.isEmpty()) {
-            return "";
-        }
+        String core = trimLeading(body, prefixOverrides);
+        core = trimTrailing(core, suffixOverrides);
+        if (SqlText.contentStart(core) == core.length()) return "";
         StringBuilder sql = new StringBuilder();
         if (prefix != null && !prefix.isBlank()) {
             sql.append(prefix.trim()).append(' ');
         }
-        sql.append(body.trim());
+        sql.append(SqlText.terminateLineComment(core));
         if (suffix != null && !suffix.isBlank()) {
             sql.append(' ').append(suffix.trim());
         }
         return sql.toString();
     }
 
-    private String removePrefixOverrides(String body, List<String> overrides) {
-        String candidate = body.trim();
-        String upper = candidate.toUpperCase(Locale.ROOT);
+    private static String trimOverride(String body, List<String> overrides, boolean leading) {
         for (String override : overrides) {
             String token = override.trim();
-            if (!token.isEmpty() && upper.startsWith(token.toUpperCase(Locale.ROOT))) {
-                return candidate.substring(token.length()).trim();
+            int start = leading ? 0 : body.length() - token.length();
+            if (token.isEmpty() || !body.regionMatches(true, start, token, 0, token.length())) {
+                continue;
             }
+            int cut = leading ? token.length() : start;
+            // Word overrides must not split identifiers; punctuation such as a SET comma still matches.
+            if (cut > 0 && cut < body.length()
+                    && SqlText.wordChar(body.charAt(cut - 1)) && SqlText.wordChar(body.charAt(cut))) {
+                continue;
+            }
+            return (leading ? body.substring(cut) : body.substring(0, cut)).trim();
         }
-        return candidate;
+        return body;
     }
 
-    private String removeSuffixOverrides(String body, List<String> overrides) {
-        String candidate = body.trim();
-        String upper = candidate.toUpperCase(Locale.ROOT);
-        for (String override : overrides) {
-            String token = override.trim();
-            if (!token.isEmpty() && upper.endsWith(token.toUpperCase(Locale.ROOT))) {
-                return candidate.substring(0, candidate.length() - token.length()).trim();
-            }
+    private static String trimLeading(String body, List<String> overrides) {
+        StringBuilder kept = new StringBuilder();
+        String rest = body;
+        while (true) {
+            int start = SqlText.contentStart(rest);
+            kept.append(rest, 0, start);
+            String content = rest.substring(start);
+            String stripped = trimOverride(content, overrides, true);
+            if (stripped.equals(content)) return kept.append(content).toString();
+            rest = stripped;
         }
-        return candidate;
+    }
+
+    private static String trimTrailing(String body, List<String> overrides) {
+        String suffix = "";
+        String rest = body;
+        while (true) {
+            int end = overrides.isEmpty() ? rest.length() : SqlText.contentEnd(rest, 0);
+            String trailing = rest.substring(end);
+            String content = rest.substring(0, end);
+            String stripped = trimOverride(content, overrides, false);
+            if (stripped.equals(content)) return content + trailing + suffix;
+            suffix = trailing + suffix;
+            rest = stripped;
+        }
     }
 }

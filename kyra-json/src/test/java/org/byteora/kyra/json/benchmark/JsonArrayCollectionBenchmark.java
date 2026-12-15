@@ -16,7 +16,9 @@ import org.openjdk.jmh.annotations.Warmup;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -65,6 +67,21 @@ public class JsonArrayCollectionBenchmark {
     @Benchmark
     public String kyraSerializeIntList(BenchmarkState state) {
         return state.kyraMapper.toJson(state.intList);
+    }
+
+    @Benchmark
+    public String kyraSerializeLinkedIntList(BenchmarkState state) {
+        return state.kyraMapper.toJson(state.linkedIntList);
+    }
+
+    @Benchmark
+    public void kyraIntListToBytes(BenchmarkState state, OutputState output) throws java.io.IOException {
+        output.sink.write(state.kyraMapper.toBytes(state.intList));
+    }
+
+    @Benchmark
+    public void kyraIntListWriteTo(BenchmarkState state, OutputState output) {
+        state.kyraMapper.writeTo(output.sink, state.intList);
     }
 
     @Benchmark
@@ -139,6 +156,12 @@ public class JsonArrayCollectionBenchmark {
         }
     }
 
+    @State(Scope.Thread)
+    public static class OutputState {
+        // Both paths write to the same non-buffering destination, as in the HTTP adapters.
+        final OutputStream sink = OutputStream.nullOutputStream();
+    }
+
     @State(Scope.Benchmark)
     public static class BenchmarkState {
         org.byteora.kyra.json.JsonMapper kyraMapper;
@@ -147,6 +170,7 @@ public class JsonArrayCollectionBenchmark {
         double[] doubles;
         long[] longs;
         List<Integer> intList;
+        List<Integer> linkedIntList;
         List<String> strList;
         String intArrayJson;
         String doubleArrayJson;
@@ -178,6 +202,7 @@ public class JsonArrayCollectionBenchmark {
                 intList.add(i * 31 - 7);
                 strList.add("item-" + i);
             }
+            linkedIntList = new LinkedList<>(intList);
             intArrayJson = kyraMapper.toJson(ints);
             doubleArrayJson = kyraMapper.toJson(doubles);
             longArrayJson = kyraMapper.toJson(longs);

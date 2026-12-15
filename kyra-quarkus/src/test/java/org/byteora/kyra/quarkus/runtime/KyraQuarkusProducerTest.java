@@ -28,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class KyraQuarkusProducerTest {
     @Test
@@ -57,6 +58,7 @@ class KyraQuarkusProducerTest {
         );
 
         QuarkusSqlExecutor executor = assertInstanceOf(QuarkusSqlExecutor.class, sqlExecutor);
+        assertThrows(UnsupportedOperationException.class, () -> executor.inTransaction(() -> 1));
         assertSame(typeConverter, executor.getTypeConverter());
         assertSame(pagingSupport, executor.getSqlPagingSupport());
         assertSame(sqlGenerator, executor.getSqlGenerator());

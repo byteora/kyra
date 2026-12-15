@@ -1,9 +1,10 @@
 package org.byteora.kyra.orm.dynamic;
 
+import org.byteora.kyra.orm.runtime.internal.SqlText;
+
 import java.lang.reflect.Array;
-import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.List;
+import java.util.AbstractList;
+import java.util.Arrays;
 import java.util.Map;
 
 public final class ForEachSqlNode implements DynamicSqlNode {
@@ -59,7 +60,8 @@ public final class ForEachSqlNode implements DynamicSqlNode {
         if (iterable == null) {
             return "";
         }
-        List<String> parts = new ArrayList<>();
+        StringBuilder sql = new StringBuilder();
+        boolean emitted = false;
         int ordinal = 0;
         for (Object value : iterable) {
             Object itemValue = value;
@@ -68,44 +70,29 @@ public final class ForEachSqlNode implements DynamicSqlNode {
                 itemValue = entry.getValue();
                 indexValue = entry.getKey();
             }
-            int unique = context.nextUniqueNumber();
-            DynamicSqlContext.Scope scope = new DynamicSqlContext.Scope();
-            if (item != null && !item.isBlank()) {
-                String itemAlias = "__frch_" + item + "_" + unique;
-                context.bind(itemAlias, itemValue);
-                scope.add(item, itemValue, itemAlias);
-            }
-            if (index != null && !index.isBlank()) {
-                String indexAlias = "__frch_" + index + "_" + unique;
-                context.bind(indexAlias, indexValue);
-                scope.add(index, indexValue, indexAlias);
-            }
-            context.pushScope(scope);
+            context.pushScope(new DynamicSqlContext.Scope());
             try {
+                if (item != null && !item.isBlank()) {
+                    context.bind(item, itemValue);
+                }
+                if (index != null && !index.isBlank()) {
+                    context.bind(index, indexValue);
+                }
                 String fragment = contents.render(context).trim();
-                if (!fragment.isEmpty()) {
-                    parts.add(fragment);
+                if (SqlText.contentStart(fragment) < fragment.length()) {
+                    String prefix = emitted ? separator : open;
+                    if (prefix != null) {
+                        sql.append(prefix);
+                    }
+                    sql.append(SqlText.terminateLineComment(fragment));
+                    emitted = true;
                 }
             } finally {
                 context.popScope();
             }
             ordinal++;
         }
-        if (parts.isEmpty()) {
-            return "";
-        }
-        StringBuilder sql = new StringBuilder();
-        if (open != null) {
-            sql.append(open);
-        }
-        Iterator<String> iterator = parts.iterator();
-        while (iterator.hasNext()) {
-            sql.append(iterator.next());
-            if (iterator.hasNext() && separator != null) {
-                sql.append(separator);
-            }
-        }
-        if (close != null) {
+        if (emitted && close != null) {
             sql.append(close);
         }
         return sql.toString();
@@ -121,13 +108,16 @@ public final class ForEachSqlNode implements DynamicSqlNode {
         if (value instanceof Map<?, ?> map) {
             return map.entrySet();
         }
+        if (value instanceof Object[] array) {
+            return Arrays.asList(array);
+        }
         if (value.getClass().isArray()) {
-            List<Object> values = new ArrayList<>();
+            // Box primitive elements as the loop visits them, without a full-size list.
             int length = Array.getLength(value);
-            for (int i = 0; i < length; i++) {
-                values.add(Array.get(value, i));
-            }
-            return values;
+            return new AbstractList<>() {
+                @Override public Object get(int index) { return Array.get(value, index); }
+                @Override public int size() { return length; }
+            };
         }
         throw new IllegalArgumentException("Collection expression '" + collection + "' did not resolve to Iterable, Map, or array");
     }

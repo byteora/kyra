@@ -52,7 +52,11 @@ public interface BaseMapper<T> {
 
     int delete(WhereWrapper query);
 
+    int deleteAll();
+
     int update(UpdateWrapper updateWrapper);
+
+    int updateAll(UpdateWrapper updateWrapper);
 
     int deleteById(Serializable id);
 

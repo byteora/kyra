@@ -1,184 +1,332 @@
 package org.byteora.kyra.excel;
 
-import java.io.ByteArrayOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
-import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 
 final class XlsxReader {
     private XlsxReader() {
     }
 
-    static ExcelWorkbook read(Path path) throws IOException {
-        try (InputStream inputStream = Files.newInputStream(path)) {
-            return read(inputStream);
+    @FunctionalInterface
+    private interface Parts {
+        InputStream open(String path) throws IOException;
+
+        default Element xml(String path) throws IOException {
+            try (var input = open(path)) {
+                return input == null ? null : XmlSupport.parse(input, true);
+            }
+        }
+
+        default Element workbookRoot() throws IOException {
+            String path = "xl/workbook.xml";
+            try {
+                return xml(path);
+            } catch (IllegalArgumentException ex) {
+                // Legacy minimal workbooks used a literal r:id without namespace declarations.
+                try (var input = open(path)) {
+                    Element root = XmlSupport.parse(input, false);
+                    if (!"workbook".equals(root.getTagName()) || root.hasAttribute("xmlns") || root.hasAttribute("xmlns:r")) {
+                        throw ex;
+                    }
+                    return root;
+                }
+            }
         }
     }
 
-    static ExcelWorkbook read(InputStream inputStream) throws IOException {
-        Map<String, byte[]> parts = readZip(inputStream);
-        byte[] workbookPart = parts.get("xl/workbook.xml");
-        if (workbookPart == null) {
+    static ExcelWorkbook read(Path path, NumberReadMode numberMode) throws IOException {
+        // Seek directly to each requested part. In particular, don't inflate every other
+        // worksheet and all embedded images before parsing the first sheet.
+        if (path.getFileSystem() == FileSystems.getDefault()) {
+            try (ZipFile zip = new ZipFile(path.toFile())) {
+                return readParts(name -> {
+                    ZipEntry entry = zip.getEntry(name);
+                    return entry == null || entry.isDirectory() ? null : zip.getInputStream(entry);
+                }, numberMode);
+            }
+        }
+        try (InputStream inputStream = Files.newInputStream(path)) {
+            return read(inputStream, numberMode);
+        }
+    }
+
+    static ExcelWorkbook read(InputStream inputStream, NumberReadMode numberMode) throws IOException {
+        Map<String, byte[]> parts = new HashMap<>();
+        try (ZipInputStream zip = new ZipInputStream(inputStream)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (!entry.isDirectory()) parts.put(entry.getName(), zip.readAllBytes());
+            }
+        }
+        return readParts(name -> {
+            byte[] part = parts.get(name);
+            return part == null ? null : new ByteArrayInputStream(part);
+        }, numberMode);
+    }
+
+    private static ExcelWorkbook readParts(Parts parts, NumberReadMode numberMode) throws IOException {
+        Element root = parts.workbookRoot();
+        if (root == null) {
             throw new IOException("Invalid xlsx file: missing xl/workbook.xml");
         }
 
-        ExcelWorkbook workbook = new ExcelWorkbook();
-        List<String> sharedStrings = parseSharedStrings(parts.get("xl/sharedStrings.xml"));
-        Map<Integer, Integer> styleMap = registerStyles(workbook, parts.get("xl/styles.xml"));
-        Map<String, String> relationships = parseRelationships(parts.get("xl/_rels/workbook.xml.rels"));
-        Document workbookDocument = XmlSupport.parse(workbookPart);
-        Element sheetsElement = XmlSupport.child(workbookDocument.getDocumentElement(), "sheets");
+        String date1904 = XmlSupport.attr(XmlSupport.child(root, "workbookPr"), "date1904");
+        ExcelWorkbook workbook = new ExcelWorkbook("1".equals(date1904) || "true".equalsIgnoreCase(date1904));
+        Relationships relationships = parseRelationships(parts.xml("xl/_rels/workbook.xml.rels"));
+        List<String> sharedStrings = parseSharedStrings(parts.xml(relationships.strings()));
+        Map<Integer, Integer> styleMap = registerStyles(workbook, parts.xml(relationships.styles()));
+        Element sheetsElement = XmlSupport.child(root, "sheets");
         if (sheetsElement == null) {
             throw new IOException("Invalid xlsx file: missing workbook sheets");
         }
 
         for (Element sheetElement : XmlSupport.children(sheetsElement, "sheet")) {
             String name = XmlSupport.attr(sheetElement, "name");
-            String relationshipId = XmlSupport.attr(sheetElement, "r:id");
-            String target = relationships.get(relationshipId);
-            if (target == null || target.isBlank()) {
-                continue;
+            String relationshipId = XmlSupport.relationshipId(sheetElement);
+            if (relationshipId.isBlank()) {
+                throw new IOException("Invalid xlsx file: missing relationship id for sheet " + name);
             }
-            String sheetPath = normalizeWorkbookTarget(target);
-            byte[] sheetPart = parts.get(sheetPath);
+            String sheetPath = relationships.targets().get(relationshipId);
+            if (sheetPath == null) {
+                throw new IOException("Invalid xlsx file: missing relationship " + relationshipId + " for sheet " + name);
+            }
+            Element sheetPart = parts.xml(sheetPath);
             if (sheetPart == null) {
-                continue;
+                throw new IOException("Invalid xlsx file: missing worksheet " + sheetPath + " for sheet " + name);
             }
-            ExcelSheet sheet = workbook.sheet(name);
-            readSheet(sheet, sheetPart, sharedStrings, styleMap);
+            ExcelSheet sheet = workbook.importSheet(name, XmlSupport.attr(sheetElement, "state"));
+            readSheet(sheet, sheetPart, sharedStrings, styleMap, numberMode);
         }
 
         if (workbook.sheets().isEmpty()) {
-            workbook.sheet("Sheet1");
+            throw new IOException("Invalid xlsx file: workbook contains no sheets");
         }
+        Element views = XmlSupport.child(root, "bookViews");
+        Element view = views == null ? null : XmlSupport.child(views, "workbookView");
+        workbook.loadActiveTab(parseInt(XmlSupport.attr(view, "activeTab"), 0));
         return workbook;
     }
 
-    private static Map<String, byte[]> readZip(InputStream inputStream) throws IOException {
-        Map<String, byte[]> parts = new LinkedHashMap<>();
-        try (ZipInputStream zip = new ZipInputStream(inputStream)) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (!entry.isDirectory()) {
-                    ByteArrayOutputStream output = new ByteArrayOutputStream();
-                    zip.transferTo(output);
-                    parts.put(entry.getName(), output.toByteArray());
-                }
-            }
-        }
-        return parts;
-    }
-
-    private static List<String> parseSharedStrings(byte[] part) {
+    private static List<String> parseSharedStrings(Element root) {
         List<String> values = new ArrayList<>();
-        if (part == null) {
+        if (root == null) {
             return values;
         }
-        Document document = XmlSupport.parse(part);
-        for (Element si : XmlSupport.children(document.getDocumentElement(), "si")) {
-            StringBuilder value = new StringBuilder();
-            for (Element text : XmlSupport.descendants(si, "t")) {
-                value.append(XmlSupport.text(text));
-            }
-            values.add(value.toString());
+        for (Element si : XmlSupport.children(root, "si")) {
+            values.add(XmlSupport.cellText(si));
         }
         return values;
     }
 
-    private static Map<String, String> parseRelationships(byte[] part) {
-        Map<String, String> relationships = new HashMap<>();
-        if (part == null) {
-            return relationships;
+    private record Relationships(Map<String, String> targets, String strings, String styles) {}
+
+    private static Relationships parseRelationships(Element root) throws IOException {
+        Map<String, String> targets = new HashMap<>();
+        // Minimal workbooks sometimes omit the relationships for these conventional paths.
+        String strings = "xl/sharedStrings.xml";
+        String styles = "xl/styles.xml";
+        if (root == null) return new Relationships(targets, strings, styles);
+        for (Element relationship : XmlSupport.children(root, "Relationship")) {
+            if ("External".equalsIgnoreCase(XmlSupport.attr(relationship, "TargetMode"))) continue;
+            String target = XmlSupport.attr(relationship, "Target");
+            if (target.isBlank()) continue;
+            String path = normalizeWorkbookTarget(target);
+            String id = XmlSupport.attr(relationship, "Id");
+            if (targets.putIfAbsent(id, path) != null) {
+                throw new IOException("Invalid xlsx file: duplicate workbook relationship " + id);
+            }
+            String type = XmlSupport.attr(relationship, "Type");
+            if (type.endsWith("/sharedStrings")) strings = path;
+            if (type.endsWith("/styles")) styles = path;
         }
-        Document document = XmlSupport.parse(part);
-        for (Element relationship : XmlSupport.children(document.getDocumentElement(), "Relationship")) {
-            relationships.put(XmlSupport.attr(relationship, "Id"), XmlSupport.attr(relationship, "Target"));
-        }
-        return relationships;
+        return new Relationships(targets, strings, styles);
     }
 
     private static void readSheet(
             ExcelSheet sheet,
-            byte[] part,
+            Element root,
             List<String> sharedStrings,
-            Map<Integer, Integer> styleMap
-    ) {
-        Document document = XmlSupport.parse(part);
-        for (Element cellElement : XmlSupport.descendants(document.getDocumentElement(), "c")) {
-            String reference = XmlSupport.attr(cellElement, "r");
-            if (reference.isBlank()) {
-                continue;
+            Map<Integer, Integer> styleMap,
+            NumberReadMode numberMode
+    ) throws IOException {
+        Element sheetData = XmlSupport.child(root, "sheetData");
+        if (sheetData == null) {
+            throw new IOException("Invalid xlsx file: missing sheetData for sheet " + sheet.name());
+        }
+        for (Element columns : XmlSupport.children(root, "cols")) {
+            for (Element col : XmlSupport.children(columns, "col")) {
+                int first = parseInt(XmlSupport.attr(col, "min"), 0);
+                int last = parseInt(XmlSupport.attr(col, "max"), first);
+                if (first < 1 || last < first || last > CellRef.MAX_COLUMN) continue;
+                sheet.hiddenColumns().set(first, last + 1, hidden(col));
+                double width = parseDouble(XmlSupport.attr(col, "width"), 0);
+                if (width > 0 && Double.isFinite(width)) sheet.addWidthSpan(first, last, width);
             }
-            ExcelCell cell = sheet.cell(reference);
-            int sourceStyle = parseInt(XmlSupport.attr(cellElement, "s"), 0);
-            cell.styleIndex(styleMap.getOrDefault(sourceStyle, 0));
-
-            Element formula = XmlSupport.child(cellElement, "f");
-            if (formula != null && XmlSupport.text(formula) != null && !XmlSupport.text(formula).isBlank()) {
-                cell.formula(XmlSupport.text(formula));
-            }
-
-            String type = XmlSupport.attr(cellElement, "t");
-            cell.value(readCellValue(cellElement, type, sharedStrings));
         }
 
-        Element mergeCells = XmlSupport.child(document.getDocumentElement(), "mergeCells");
+        Element mergeCells = XmlSupport.child(root, "mergeCells");
         if (mergeCells != null) {
             for (Element mergeCell : XmlSupport.children(mergeCells, "mergeCell")) {
                 String range = XmlSupport.attr(mergeCell, "ref");
                 if (!range.isBlank()) {
-                    sheet.merge(range);
+                    try {
+                        sheet.loadMerge(CellRange.parse(range));
+                    } catch (IllegalArgumentException ex) {
+                        throw new IOException("Invalid merge '" + range + "' in sheet " + sheet.name()
+                                + ": " + ex.getMessage(), ex);
+                    }
                 }
             }
         }
+
+        boolean hasMerges = !sheet.mergedRegions().isEmpty();
+        MergedCells shadows = null;
+        int shadowRow = 0;
+        var sharedFormulas = new SharedFormulas();
+        var seenRows = new BitSet();
+        var seenColumns = new BitSet();
+        int rowNumber = 0;
+        for (Element row : XmlSupport.children(sheetData, "row")) {
+            var cells = XmlSupport.children(row, "c");
+            rowNumber = resolveRow(sheet.name(), row, cells, rowNumber + 1);
+            if (seenRows.get(rowNumber)) {
+                throw new IOException("Duplicate row " + rowNumber + " in sheet " + sheet.name());
+            }
+            seenRows.set(rowNumber);
+            seenColumns.clear();
+            if (hidden(row)) sheet.loadHiddenRow(rowNumber);
+            double height = parseDouble(XmlSupport.attr(row, "ht"), 0);
+            if (height > 0 && Double.isFinite(height)) {
+                sheet.height1Based(rowNumber, height);
+            }
+            int column = 0;
+            for (Element element : cells) {
+                String reference = XmlSupport.attr(element, "r");
+                CellRef ref;
+                try {
+                    ref = reference.isBlank() ? new CellRef(rowNumber, column + 1) : CellRef.parse(reference);
+                } catch (IllegalArgumentException ex) {
+                    throw new IOException("Invalid cell '" + reference + "' in sheet " + sheet.name() + " row " + rowNumber, ex);
+                }
+                column = ref.column();
+                if (ref.row() != rowNumber || seenColumns.get(column)) {
+                    throw new IOException("Conflicting cell " + ref.reference() + " in sheet " + sheet.name() + " row " + rowNumber);
+                }
+                seenColumns.set(column);
+                int sourceStyle = parseInt(XmlSupport.attr(element, "s"), 0);
+                int style = styleMap.getOrDefault(sourceStyle, 0);
+                if (hasMerges && sourceStyle == 0 && style == 0 && isEmptyPlaceholder(element)) {
+                    // Sweep only rows with candidates, never the full area of a sparse merge.
+                    if (shadows == null || ref.row() < shadowRow) {
+                        shadows = new MergedCells();
+                        sheet.mergedRegions().forEach(shadows::add);
+                    }
+                    if (ref.row() != shadowRow) {
+                        shadowRow = ref.row();
+                        shadows.advanceTo(shadowRow);
+                    }
+                    if (shadows.isShadow(column)) continue;
+                }
+                ExcelCell cell = sheet.cell(ref.row(), column);
+                cell.styleIndex(style);
+                Element formula = XmlSupport.child(element, "f");
+                String type = XmlSupport.attr(element, "t");
+                Object value = readCellValue(element, type, sharedStrings, numberMode, cell);
+                if (formula == null) {
+                    cell.load(null, value);
+                } else {
+                    if ((type.isEmpty() || "n".equals(type)) && value instanceof String) {
+                        // A malformed numeric cache is not a string result.
+                        value = null;
+                    }
+                    sharedFormulas.load(cell, formula, value);
+                }
+            }
+            // Real cells and heights mark their own rows. Rows containing only synthesized
+            // merge placeholders live solely in the merge index, unlike explicit empty rows.
+            if (column == 0) sheet.markRow(rowNumber);
+        }
+        sharedFormulas.finish();
     }
 
-    private static Object readCellValue(Element cellElement, String type, List<String> sharedStrings) {
+    private static int resolveRow(String sheet, Element row, Iterable<Element> cells, int fallback) throws IOException {
+        String index = XmlSupport.attr(row, "r");
+        try {
+            if (index.isBlank()) {
+                // A sparse row may omit r, even if the first cell with an address is not first.
+                for (Element cell : cells) {
+                    String reference = XmlSupport.attr(cell, "r");
+                    if (!reference.isBlank()) return CellRef.parse(reference).row();
+                }
+            }
+            int number = index.isBlank() ? fallback : Integer.parseInt(index.strip());
+            CellRef.requireValid(number, 1);
+            return number;
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Invalid row coordinate in sheet " + sheet + ": " + ex.getMessage(), ex);
+        }
+    }
+
+    private static boolean isEmptyPlaceholder(Element cell) {
+        for (var node = cell.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (node instanceof Element) return false;
+        }
+        return true;
+    }
+
+    private static Object readCellValue(
+            Element cellElement, String type, List<String> sharedStrings, NumberReadMode numberMode, ExcelCell cell
+    ) throws IOException {
         if ("inlineStr".equals(type)) {
             Element inlineString = XmlSupport.child(cellElement, "is");
-            if (inlineString == null) {
-                return null;
-            }
-            StringBuilder value = new StringBuilder();
-            for (Element text : XmlSupport.descendants(inlineString, "t")) {
-                value.append(XmlSupport.text(text));
-            }
-            return value.toString();
+            return inlineString == null ? null : XmlSupport.cellText(inlineString);
         }
         Element valueElement = XmlSupport.child(cellElement, "v");
         String raw = XmlSupport.text(valueElement);
-        if (raw == null) {
-            return null;
-        }
+        if (raw == null) return null;
+        if ("str".equals(type)) return XmlSupport.decodeCellText(raw);
+        raw = raw.strip();
+        if (raw.isEmpty()) return null;
         return switch (type) {
             case "s" -> {
                 int index = parseInt(raw, -1);
-                yield index >= 0 && index < sharedStrings.size() ? sharedStrings.get(index) : raw;
+                if (index < 0 || index >= sharedStrings.size()) {
+                    throw new IOException("Invalid shared string index " + raw + " at " + cell.reference());
+                }
+                yield sharedStrings.get(index);
             }
-            case "b" -> "1".equals(raw) || "true".equalsIgnoreCase(raw);
-            case "str" -> raw;
-            default -> parseNumber(raw);
+            case "e", "d" -> new ExcelCell.ImportedLiteral(type, raw);
+            case "b" -> {
+                if ("1".equals(raw) || "true".equalsIgnoreCase(raw)) yield true;
+                if ("0".equals(raw) || "false".equalsIgnoreCase(raw)) yield false;
+                throw new IOException("Invalid boolean value " + raw + " at " + cell.reference());
+            }
+            default -> parseNumber(raw, numberMode);
         };
     }
 
-    private static Map<Integer, Integer> registerStyles(ExcelWorkbook workbook, byte[] part) {
+    private static Map<Integer, Integer> registerStyles(ExcelWorkbook workbook, Element root) {
         Map<Integer, Integer> styleMap = new HashMap<>();
         styleMap.put(0, 0);
-        if (part == null) {
+        if (root == null) {
             return styleMap;
         }
-        Document document = XmlSupport.parse(part);
-        Element root = document.getDocumentElement();
         Map<Integer, String> numberFormats = parseNumberFormats(XmlSupport.child(root, "numFmts"));
         List<FontStyle> fonts = parseFonts(XmlSupport.child(root, "fonts"));
         List<String> fills = parseFills(XmlSupport.child(root, "fills"));
@@ -194,7 +342,7 @@ final class XlsxReader {
             CellStyle.Builder builder = CellStyle.builder()
                     .font(font)
                     .fillColor(fill)
-                    .numberFormat(numberFormats.getOrDefault(numberFormatId, builtInNumberFormat(numberFormatId)));
+                    .numberFormat(numberFormats.getOrDefault(numberFormatId, StyleRegistry.builtInFormat(numberFormatId)));
             Element alignment = XmlSupport.child(xf, "alignment");
             if (alignment != null) {
                 builder.horizontalAlignment(nullIfBlank(XmlSupport.attr(alignment, "horizontal")))
@@ -214,7 +362,8 @@ final class XlsxReader {
             return formats;
         }
         for (Element numFmt : XmlSupport.children(numFmts, "numFmt")) {
-            formats.put(parseInt(XmlSupport.attr(numFmt, "numFmtId"), 0), XmlSupport.attr(numFmt, "formatCode"));
+            formats.put(parseInt(XmlSupport.attr(numFmt, "numFmtId"), 0),
+                    XmlSupport.decodeCellText(XmlSupport.attr(numFmt, "formatCode")));
         }
         return formats;
     }
@@ -230,14 +379,14 @@ final class XlsxReader {
             Element size = XmlSupport.child(font, "sz");
             Element color = XmlSupport.child(font, "color");
             if (name != null) {
-                builder.name(XmlSupport.attr(name, "val"));
+                builder.name(XmlSupport.decodeCellText(XmlSupport.attr(name, "val")));
             }
             if (size != null) {
                 builder.size(parseDouble(XmlSupport.attr(size, "val"), 11D));
             }
-            builder.bold(XmlSupport.child(font, "b") != null)
-                    .italic(XmlSupport.child(font, "i") != null)
-                    .underline(XmlSupport.child(font, "u") != null);
+            builder.bold(fontFlag(font, "b"))
+                    .italic(fontFlag(font, "i"))
+                    .underline(fontFlag(font, "u"));
             String rgb = XmlSupport.attr(color, "rgb");
             if (!rgb.isBlank()) {
                 builder.color(rgb);
@@ -245,6 +394,13 @@ final class XlsxReader {
             fonts.add(builder.build());
         }
         return fonts;
+    }
+
+    private static boolean fontFlag(Element font, String name) {
+        Element flag = XmlSupport.child(font, name);
+        if (flag == null) return false;
+        String value = XmlSupport.attr(flag, "val");
+        return !"0".equals(value) && !"false".equalsIgnoreCase(value) && !"none".equalsIgnoreCase(value);
     }
 
     private static List<String> parseFills(Element fillsElement) {
@@ -262,19 +418,36 @@ final class XlsxReader {
     }
 
     private static String normalizeWorkbookTarget(String target) {
-        String value = target.startsWith("/") ? target.substring(1) : target;
-        return value.startsWith("xl/") ? value : "xl/" + value;
+        // Resolve relative targets from xl/workbook.xml, keeping legacy xl/... targets.
+        String path = target.startsWith("/") ? target.substring(1)
+                : target.startsWith("xl/") ? target : "xl/" + target;
+        return Path.of(path).normalize().toString().replace(File.separatorChar, '/');
     }
 
-    private static Object parseNumber(String raw) {
+    static Object parseNumber(String raw, NumberReadMode numberMode) {
         try {
             if (raw.contains(".") || raw.contains("E") || raw.contains("e")) {
-                return Double.parseDouble(raw);
+                BigDecimal exact = new BigDecimal(raw);
+                if (numberMode == NumberReadMode.EXACT) {
+                    return new ExcelCell.ImportedNumber(raw, exact, exact);
+                }
+                double value = Double.parseDouble(raw);
+                return new ExcelCell.ImportedNumber(raw, exact, Double.isFinite(value) ? value : raw);
             }
-            return Long.parseLong(raw);
+            if (numberMode == NumberReadMode.EXACT) return new BigInteger(raw);
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException overflow) {
+                return new ExcelCell.ImportedNumber(raw, new BigInteger(raw), raw);
+            }
         } catch (NumberFormatException ex) {
             return raw;
         }
+    }
+
+    private static boolean hidden(Element element) {
+        String value = XmlSupport.attr(element, "hidden");
+        return "1".equals(value) || "true".equalsIgnoreCase(value);
     }
 
     private static int parseInt(String value, int defaultValue) {
@@ -307,17 +480,4 @@ final class XlsxReader {
         return value == null || value.isBlank() ? null : value;
     }
 
-    private static String builtInNumberFormat(int id) {
-        return switch (id) {
-            case 1 -> "0";
-            case 2 -> "0.00";
-            case 3 -> "#,##0";
-            case 4 -> "#,##0.00";
-            case 9 -> "0%";
-            case 10 -> "0.00%";
-            case 14 -> "m/d/yy";
-            case 22 -> "m/d/yy h:mm";
-            default -> null;
-        };
-    }
 }

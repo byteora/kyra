@@ -1,5 +1,7 @@
 package org.byteora.kyra.excel;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -12,7 +14,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 
 public final class Cell {
-    private static final LocalDate EXCEL_EPOCH = LocalDate.of(1899, 12, 30);
+    private static final LocalDate EXCEL_EPOCH = LocalDate.of(1899, 12, 31);
+    private static final LocalDate EXCEL_EPOCH_1904 = LocalDate.of(1904, 1, 1);
     private static final String DEFAULT_DATE_FORMAT = "yyyy-mm-dd";
     private static final String DEFAULT_TIME_FORMAT = "hh:mm:ss";
     private static final String DEFAULT_DATETIME_FORMAT = "yyyy-mm-dd hh:mm:ss";
@@ -22,9 +25,33 @@ public final class Cell {
     private CellStyle style;
 
     private Cell(Object value, String formula, CellStyle style) {
-        this.value = value;
+        this.value = value instanceof Number number ? snapshotNumber(number) : value;
         this.formula = formula;
         this.style = style;
+    }
+
+    static Number snapshotNumber(Number number) {
+        requireFinite(number);
+        if (number instanceof Integer || number instanceof Long || number instanceof Double
+                || number instanceof Float || number instanceof Short || number instanceof Byte
+                || number.getClass() == BigDecimal.class || number.getClass() == BigInteger.class) {
+            return number;
+        }
+        // Counters and custom numbers may change between appending the cell and flushing the row.
+        String literal = number.toString();
+        if (literal == null) throw new IllegalArgumentException("Missing Excel numeric value");
+        try {
+            return new BigDecimal(literal);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid Excel number from " + number.getClass().getName(), ex);
+        }
+    }
+
+    static void requireFinite(Object value) {
+        if (value instanceof Double d && !Double.isFinite(d)
+                || value instanceof Float f && !Float.isFinite(f)) {
+            throw new IllegalArgumentException("Excel cell numbers must be finite: " + value);
+        }
     }
 
     public static Cell blank() {
@@ -69,7 +96,7 @@ public final class Cell {
     }
 
     public static Cell date(LocalDate value, String format) {
-        return number(toExcelDate(value)).numberFormat(format);
+        return new Cell(Objects.requireNonNull(value, "value"), null, null).numberFormat(format);
     }
 
     public static Cell date(String value, String inputFormat) {
@@ -117,7 +144,7 @@ public final class Cell {
     }
 
     public static Cell datetime(LocalDateTime value, String format) {
-        return number(toExcelDateTime(value)).numberFormat(format);
+        return new Cell(Objects.requireNonNull(value, "value"), null, null).numberFormat(format);
     }
 
     public static Cell datetime(String value, String inputFormat) {
@@ -153,11 +180,11 @@ public final class Cell {
     }
 
     public static Cell formula(String formula) {
-        return new Cell(null, Objects.requireNonNull(formula, "formula"), null);
+        return formula(formula, null);
     }
 
     public static Cell formula(String formula, Number cachedValue) {
-        return new Cell(cachedValue, Objects.requireNonNull(formula, "formula"), null);
+        return new Cell(cachedValue, ExcelCell.normalizeFormula(formula), null);
     }
 
     public Cell style(CellStyle style) {
@@ -208,17 +235,29 @@ public final class Cell {
         return style(styleBuilder().wrapText(true).build());
     }
 
-    void applyTo(ExcelCell cell) {
-        cell.value(value);
+    void applyTo(ExcelCell cell, boolean date1904) {
+        cell.clearFormula();
         if (formula != null) {
-            cell.formula(formula);
+            cell.setNormalizedFormula(formula);
         }
+        cell.value(value(date1904));
         if (style != null) {
             cell.style(style);
         }
     }
 
     Object value() {
+        return value(false);
+    }
+
+    // A Cell may be reused across workbooks. Only typed dates depend on the destination epoch.
+    private Object value(boolean date1904) {
+        if (value instanceof LocalDate date) {
+            return toExcelDate(date, date1904);
+        }
+        if (value instanceof LocalDateTime dateTime) {
+            return toExcelDate(dateTime.toLocalDate(), date1904) + toExcelTime(dateTime.toLocalTime());
+        }
         return value;
     }
 
@@ -241,18 +280,17 @@ public final class Cell {
         return scale == 0 ? "0" : "0." + "0".repeat(scale);
     }
 
-    private static double toExcelDate(LocalDate value) {
-        Objects.requireNonNull(value, "value");
-        return ChronoUnit.DAYS.between(EXCEL_EPOCH, value);
+    private static double toExcelDate(LocalDate value, boolean date1904) {
+        if (date1904) {
+            return ChronoUnit.DAYS.between(EXCEL_EPOCH_1904, value);
+        }
+        long days = ChronoUnit.DAYS.between(EXCEL_EPOCH, value);
+        // Excel reserves serial 60 for the nonexistent 1900-02-29.
+        return days >= 60 ? days + 1 : days;
     }
 
     private static double toExcelTime(LocalTime value) {
         Objects.requireNonNull(value, "value");
         return value.toSecondOfDay() / 86_400D + value.getNano() / 86_400_000_000_000D;
-    }
-
-    private static double toExcelDateTime(LocalDateTime value) {
-        Objects.requireNonNull(value, "value");
-        return toExcelDate(value.toLocalDate()) + toExcelTime(value.toLocalTime());
     }
 }

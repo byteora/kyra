@@ -15,11 +15,11 @@ public final class OffsetFetchPagingRenderer implements PagingRenderer {
             throw new SqlExecutorException("Dialect " + context.dialect().id() + " does not support LIMIT on update/delete");
         }
         if (context.dialect().capabilities().requiresOrderByForOffsetFetch()
-                && context.sql().indexOf(" ORDER BY ") < 0) {
+                && !CountSqlScanner.hasOuterOrderBy(context.sql().toString(), context.dialect().dbType())) {
             context.sql().append(" ORDER BY 1");
         }
         context.sql().append(" OFFSET ? ROWS FETCH NEXT ? ROWS ONLY");
-        context.args().add(pageClause.offset() == null ? 0 : pageClause.offset());
+        context.args().add(pageClause.offsetValue() == null ? 0 : pageClause.offsetValue());
         context.args().add(pageClause.limit());
     }
 }

@@ -10,6 +10,14 @@ public record FontStyle(
 ) {
     public static final FontStyle DEFAULT = builder().build();
 
+    public FontStyle {
+        name = name == null || name.isBlank() ? "Calibri" : name;
+        color = XmlColor.normalize(color);
+        if (!Double.isFinite(size) || size <= 0D) {
+            throw new IllegalArgumentException("Font size must be finite and positive");
+        }
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -38,7 +46,7 @@ public record FontStyle(
         }
 
         public Builder size(double size) {
-            if (size <= 0D) {
+            if (!Double.isFinite(size) || size <= 0D) {
                 throw new IllegalArgumentException("Font size must be positive");
             }
             this.size = size;
@@ -66,7 +74,7 @@ public record FontStyle(
         }
 
         public FontStyle build() {
-            return new FontStyle(name == null || name.isBlank() ? "Calibri" : name, size, bold, italic, underline, color);
+            return new FontStyle(name, size, bold, italic, underline, color);
         }
     }
 }

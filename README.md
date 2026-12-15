@@ -182,6 +182,31 @@ User decoded = mapper.fromJson(json, User.class);
 List<User> users = mapper.fromJson(jsonArray, new TypeRef<List<User>>() {});
 ```
 
+For HTTP or files, use `mapper.readFrom(input, new TypeRef<List<User>>() {})` and
+`mapper.writeTo(output, users)`. The built-in mapper parses and writes directly without closing
+the caller's streams. Both the Spring Boot and Quarkus adapters use these methods. Numeric lists
+are written in one pass without a full-size copy. Reading a `List` still materializes the result.
+
+The built-in mapper rejects duplicate property names on read and write, including collisions after
+converting map keys to strings or applying `@Flatten`. Nested prefixes concatenate. On read, named
+properties take precedence over the longest matching map prefix. The writer rejects map keys that
+would be read into another known property or map, even when the child is null. A null child with
+an erased generic type reserves its entire prefix, so use a distinct one (an empty prefix matches all keys).
+
+An `@Alias` property accepts its original name or its alias, but not both in the same object.
+After a `ReflectorRegistry` replacement, existing mappers refresh the cached binding on the next use
+of that type.
+
+`Number` values decode as `Long`, `BigInteger`, or `BigDecimal`. Reading an overflowing `float` or
+`double`, or writing `NaN` or infinity, raises `JsonException`. JDBC `Date` uses a date-only string,
+and `Time` uses `HH:mm:ss` or `HH:mm:ss.SSS` and rejects sub-millisecond precision. A `java.util.Date`
+field also accepts these two forms and restores the corresponding JDBC subtype. `Timestamp` uses an
+ISO-8601 instant.
+For a `java.util.Date` target, instants with sub-millisecond precision decode as `java.sql.Timestamp`
+to retain nanoseconds. Custom `Number` types without a handler must return a valid JSON number from `toString()`.
+`char` and `Character` reject values longer than one Java `char`. An empty string maps to `'\0'`
+and `null`, respectively.
+
 Custom type handlers:
 
 ```java
@@ -247,6 +272,13 @@ public interface UserMapper {
 </mapper>
 ```
 
+Dynamic SQL expressions support signed numbers, subtraction and scientific notation, for example
+`status == -1`, `amount - fee` and `rate >= 1e-4`. Integer arithmetic promotes to `BigInteger`
+on `long` overflow. Decimal arithmetic uses `BigDecimal`.
+Quoted `}` characters do not end a `${...}` expression. `<where>` and `<set>` skip ordinary SQL
+comments, including comments between adjacent terms, and remove every leading `AND` or `OR` and
+every trailing comma. Comment-only fragments do not generate clauses or `<foreach>` separators.
+
 ## Runtime Usage
 
 ### Using the ORM Directly
@@ -266,7 +298,10 @@ User user = userMapper.selectById(1L);
 
 ### SQL Debug Logging
 
-`DefaultSqlExecutor` logs executed SQL and parameters at `DEBUG` level.
+`DefaultSqlExecutor` reuses bound JDBC values for `DEBUG` logs without invoking type converters
+again. SQL previews are limited to 3 rows per batch, 64 parameters per row and 4096 characters
+in total. Long values are truncated and arrays are summarized by type and length. Failures log
+the SQL template and original exception.
 
 Spring Boot example:
 
@@ -297,7 +332,29 @@ User user = userMapper.one(UserTable.TABLE.id.eq(1L));
 ```
 
 `BaseMapper` also provides `count`, `exists`, `page`, `insert`, `updateById`, `update`, and delete
-operations.
+operations. `delete` and `update` without a condition are rejected before execution; use
+`deleteAll()` or `updateAll(...)` to affect every row. `setAllowsUnqualifiedWrites(true)` restores
+the previous behavior.
+
+`dsl.update(table, ...)` and `dsl.delete(table, ...)` use the supplied table and alias. Collection
+`insert` and `updateById` preserve iteration order in chunks of up to 512 requests by default;
+`setWriteBatchSize` changes the chunk size. The built-in JDBC executor batches only adjacent requests with identical SQL after interception. Each JDBC
+`SUCCESS_NO_INFO` counts as one successful statement.
+Parameter arrays in the same batch must have equal lengths. Bind an explicit `null` rather
+than omitting a position.
+
+**Batching does not start a transaction.** With auto-commit, earlier writes can remain committed
+after a later failure. For plain JDBC, explicitly wrap the entire operation in a local transaction:
+
+```java
+var executor = new DefaultSqlExecutor(dataSource);
+var dsl = new DSLContext(executor);
+int rows = executor.inTransaction(() -> dsl.insert(users));
+```
+
+The connection must start in auto-commit mode. Work on the same executor and thread commits when
+the callback returns and rolls back when an exception escapes. Nested scopes are unsupported.
+For Spring and Quarkus adapters, use framework-managed `@Transactional` instead of `inTransaction`.
 
 ### 2. `DSLContext.from(table)` Entity Queries
 
@@ -315,9 +372,44 @@ boolean anyAdults = dsl.from(UserTable.TABLE)
         .exists();
 ```
 
+`count()` ignores outer `LIMIT`, `OFFSET` and `FETCH` clauses, preserves paging in subqueries,
+and counts groups for grouped queries.
+`exists()` checks for result rows after the limit and offset. `limit(0)` returns `false`.
+An ungrouped `SELECT COUNT(*)` returns a row even when its value is zero, so `exists()` is
+`true` in that case. Use `dsl.from(table).where(...).exists()` to check for matching entities.
+Do not combine `page()` with `limit()`. The default pager rejects outer paging clauses in XML
+or interceptor-generated SQL before executing the query. Use `slice(current, size)` when the total
+is unnecessary; its `total` is null. `seek(lastId, size)` reads the next id-ordered batch without a
+count query. An `IN` or `NOT IN` list longer than 1,000 values is split into `OR` or `AND` groups.
+Built-in dialects support 64-bit offsets;
+custom paging renderers should bind `PageClause.offsetValue()` directly. Custom SQL generators with their own dialect registry
+should expose it via `dialect(DbType)` so pagination and counts use the same dialect.
+On H2, wrapped counts for `DISTINCT` and `GROUP BY` allow duplicate output names. For a wildcard
+of unknown width, the built-in JDBC executor prepares the unpaged query to obtain its column count
+without fetching any rows.
+
+`one()` returns `null` on an empty result and fails as soon as it detects a second row.
+Both entity and projection queries support `fetchSize(1000).forEach(handler)`. The built-in JDBC
+executor invokes the handler synchronously in result order while the connection is open, without
+collecting a `List`. Handler exceptions, including `SQLException`, stop iteration and propagate
+unchanged after JDBC resources are released.
+Custom `SqlExecutor` implementations must implement `forEach`; there is no `selectList` fallback.
+
+For typed projections such as `TypeRef<Map<String, Long>>`, the JDBC executor converts each column
+to the declared value type. A `Number` target retains the driver's numeric type, such as `Long` or
+`BigDecimal`. Raw `Map` projections retain driver values. SQL `NULL` maps to the Java
+default for primitive types and stays `null` for boxed types.
+For `char` and `Character`, non-null values must contain exactly one Java `char`. Longer strings
+are rejected instead of being truncated.
+
+`fetchSize` is a positive JDBC hint for `forEach`, not a row limit. Omit it for driver defaults.
+Actual cursor fetching depends on the driver: PostgreSQL typically needs a transaction with
+auto-commit off, while MySQL Connector/J typically needs `useCursorFetch=true`.
+`fetchSize` does not change transaction settings.
+
 ### 3. `DSLContext.query(resultType)` Projection Queries
 
-Choose the result type when the query starts; terminal methods are always parameterless:
+Choose the result type when the query starts; terminal methods need no type argument:
 
 ```java
 var total = Functions.count().as("total");
@@ -563,14 +655,26 @@ try (StreamingExcelWorkbook workbook = KyraExcel.stream(Path.of("large-report.xl
             Cell.text("Id").style(Style.bold()),
             Cell.text("Name").style(Style.bold()));
 
-    while (source.hasNext()) {
-        ReportRow item = source.next();
-        sheet.row(
-                Cell.number(item.id()),
-                Cell.text(item.name()));
-    }
+    dsl.from(UserTable.TABLE)
+            .orderBy(UserTable.TABLE.id.asc())
+            .fetchSize(1000)
+            .forEach(user -> sheet.row(
+                    Cell.text(user.getId().toString()),
+                    Cell.text(user.getName())));
 }
 ```
+
+This example uses `kyra-orm`, but `kyra-excel` has no ORM dependency. Use text for long identifiers
+to avoid Excel's numeric rounding. Each sheet holds at most 1,048,576 rows including the header.
+Closing the workbook finishes the ZIP and closes the output stream.
+
+Run `bash gradlew :kyra-excel:streamingReportStress` to verify local XML input (72 MiB of whitespace
+and one cell), a 1,024-column row of long strings and a million-row report with a 64 MiB heap.
+The task requires no database and runs separately from regular tests.
+
+Streaming rows capture styles when cells are appended. Reusing a `Cell` with a different style
+does not affect earlier cells. Wide rows feed the buffered encoder in chunks without assembling
+the entire row's XML first.
 
 Streaming sheets are forward-only: create sheets sequentially, configure column widths before the first row, and do not modify a row after starting the next one. Styles, widths, row heights, skipped columns, formulas, and merged regions are supported. Memory usage depends primarily on the current row, bounded write batch, styles, and merged regions rather than total row count. Batches are triggered by byte size rather than row count or time, avoiding row-size variance and frequent `flush()` calls. Use `KyraExcel.stream(outputStream)` to write directly to an HTTP response.
 
@@ -585,7 +689,51 @@ String numberFormat = sheet.cell("B2").style().numberFormat();
 String formula = sheet.cell("E2").formula().orElse(null);
 ```
 
-You can also read from any `InputStream` via `KyraExcel.read(inputStream)`.
+For local files, prefer `KyraExcel.open(path)`: it parses XML directly from the required ZIP entries
+without buffering a whole worksheet's bytes or loading embedded images. `KyraExcel.read(inputStream)`
+accepts any `InputStream` and buffers the decompressed entries first. Both APIs still build XML trees
+and the workbook in memory; neither streams rows to the caller. `KyraExcel.readRows(path)` and
+`readRows(inputStream)` visit rows directly. A file is parsed from its ZIP entry, and a stream spills
+only the selected worksheet to a temporary file, discarding images and other unused parts. Return
+false from the row callback to stop.
+
+Worksheet relationships are identified by XML namespace. Workbook relationships also locate shared
+strings and styles. Missing worksheet data, invalid shared string indexes and malformed booleans
+raise errors. Imported workbooks retain their 1900 or 1904 date system, including for new
+`Cell.date` and `Cell.datetime` values. Empty, unstyled placeholders under merged regions do not
+allocate `ExcelCell` objects on import. After unmerging, rows occupied only by that merge no longer
+affect where `row()` appends. Missing row numbers can be inferred from cell addresses. Duplicate
+or conflicting coordinates raise an error.
+
+Saving preserves `hidden` and `veryHidden` worksheets and explicitly hidden rows and columns.
+Imported column widths stay stored as ranges. Only the active sheet is selected. If its index is invalid or points to a hidden sheet, the first
+visible sheet is selected instead. Import fails for unknown sheet states or if no sheet is visible.
+
+Default reads still return `Long` / `Double` and fall back to strings for integers outside the
+`Long` range. For exact numbers, use `KyraExcel.open(path, NumberReadMode.EXACT)` or
+`KyraExcel.read(inputStream, NumberReadMode.EXACT)`. Integers become `BigInteger`, decimals and
+scientific notation become `BigDecimal`, including cached numeric formula results. Unedited numeric
+cells retain their original numbers for saving and `SUM`, even when default reads expose a large
+integer as a string. Precision is limited to the stored XLSX value; digits rounded away by other
+applications cannot be recovered.
+
+In-memory `sheet()` lookups trim the name and ignore case, returning the existing sheet on a match.
+Streaming workbooks only create sheets and reject duplicate names. Both writers preserve control
+characters and line endings in cell text and reject `NaN` and infinities as numbers or formula caches.
+Creating a `Cell` or assigning a value directly captures mutable numbers such as `AtomicLong` using
+their decimal representation.
+
+Import expands shared A1 formulas into independent formulas, shifting relative references and
+preserving absolute ones. Saving without data edits retains numeric, text, boolean and error caches.
+ISO dates (`t="d"`) are exposed as strings but retain their date type until replaced. Sums involving
+these dates or errors are left for Excel to recalculate when their caches are invalidated.
+On save, in-memory workbooks can evaluate same-sheet `SUM(A1:B2)` ranges and nested sums.
+Running totals in the same column (e.g. `SUM($A$1:A2)` followed by `SUM($A$1:A3)`) reuse the
+previous total within that save and add only the new rows. Editing
+cell data, adding a sheet, merging or unmerging cells invalidates imported formula caches, including cross-sheet
+references. Excel recalculates unsupported formulas and circular references on open. Explicit
+`Cell.formula(formula, cachedValue)` values take precedence.
+Streaming writers cannot revisit earlier rows, so supply a cached value if one is needed.
 
 ### Cell Factories
 
@@ -625,10 +773,13 @@ Available `Style` shortcuts include `bold()`, `italic()`, `fontColor(...)`, `fil
 
 ### Rows, Columns, and Merges
 
-- `sheet.row()` appends the next row; `sheet.row(index)` / `sheet.row("A3")` target a specific row.
+- `sheet.row()` always appends after the last used row, including in a reopened workbook. Use `sheet.row(0)` (first row) or `sheet.row("A3")` (third row) to read or edit existing rows.
 - `row.cell(Cell...)` writes cells left-to-right; `row.skip([count])` leaves gaps.
 - `sheet.width(col, w)` / `sheet.height(rowIndex, h)` size columns and rows.
-- `sheet.merge("A1:B1")` / `sheet.unmerge(...)` manage merged regions.
+- `sheet.merge("A1:B1")` / `sheet.unmerge(...)` manage merged regions. Repeating the same merge
+  has no effect. Different regions that share a cell are rejected, including on import.
+- Only the top-left value is retained in a merged region. For streaming sheets, declare the merge
+  before flushing its first row; rows already written cannot be changed.
 
 ## Quarkus Integration
 
@@ -717,6 +868,7 @@ The `simple` module includes JMH benchmarks covering:
 
 - Single-row query `selectById`
 - Range query `selectByAgeRange`
+- Allocation comparison for `list()` and `forEach()` over the same 1,000 H2 rows
 - Single-row insert `insertOne`
 - Single-row update `updateById`
 - Single-row delete `deleteById`
@@ -731,6 +883,13 @@ Run:
 
 ```bash
 ./gradlew :simple:jmh
+```
+
+Isolate the ORM iteration and JSON output paths (`gc.alloc.rate.norm` reports allocated bytes per operation):
+
+```bash
+bash gradlew :simple:jmh --args='SimpleMapperPerformanceBenchmark.kyraReadAll.* -prof gc'
+bash gradlew :kyra-json:jmh '-PjmhArgs=JsonArrayCollectionBenchmark.kyraIntList.* -prof gc'
 ```
 
 Compare `Kyra` / `MyBatis-Plus` / `jOOQ` / `Jimmer` only:

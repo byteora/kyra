@@ -46,6 +46,10 @@ public final class RenderContext {
         return args;
     }
 
+    public String tableReference(Table<?> table) {
+        return dialect.identifiers().tableReference(table.tableName(), table.alias());
+    }
+
     public void clearColumnQualifiers() {
         columnQualifiers.clear();
     }

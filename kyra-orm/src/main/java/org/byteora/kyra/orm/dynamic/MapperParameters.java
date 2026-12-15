@@ -23,9 +23,12 @@ public final class MapperParameters {
             }
         }
         for (int i = 0; i < names.length; i++) {
-            parameters.put(names[i], values[i]);
             parameters.put("arg" + i, values[i]);
             parameters.put("param" + (i + 1), values[i]);
+        }
+        // Explicit names win over every generated alias, including when the value is null.
+        for (int i = 0; i < names.length; i++) {
+            parameters.put(names[i], values[i]);
         }
         if (!parameters.containsKey("_parameter")) {
             parameters.put("_parameter", parameters);

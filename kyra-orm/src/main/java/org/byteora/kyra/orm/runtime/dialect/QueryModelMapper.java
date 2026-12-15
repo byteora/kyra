@@ -7,33 +7,31 @@ import org.byteora.kyra.orm.query.QueryJoin;
 import org.byteora.kyra.orm.query.SqlExpression;
 
 import java.util.List;
+import java.util.function.Function;
 
 public final class QueryModelMapper {
     private QueryModelMapper() {
     }
 
     public static QueryModel from(QueryDefinition definition) {
-        List<SelectItem> selectItems = definition.selectExpressions().stream()
-                .map(QueryModelMapper::toSelectItem)
-                .toList();
-        List<JoinItem> joinItems = definition.joins().stream()
-                .map(QueryModelMapper::toJoinItem)
-                .toList();
-        List<GroupByItem> groupByItems = definition.groupByExpressions().stream()
-                .map(GroupByItem::new)
-                .toList();
-        List<OrderItem> orderItems = definition.where() == null
-                ? List.of()
-                : definition.where().orders().stream().map(QueryModelMapper::toOrderItem).toList();
+        var where = definition.where();
         return new QueryModel(
                 definition,
-                selectItems,
-                joinItems,
-                groupByItems,
-                orderItems,
-                new WhereClause(definition.where() == null ? null : definition.where().condition()),
+                items(definition.selectExpressions(), QueryModelMapper::toSelectItem),
+                items(definition.joins(), QueryModelMapper::toJoinItem),
+                items(definition.groupByExpressions(), GroupByItem::new),
+                where == null ? List.of() : items(where.orders(), QueryModelMapper::toOrderItem),
+                new WhereClause(where == null ? null : where.condition()),
                 new HavingClause(definition.having())
         );
+    }
+
+    private static <S, T> List<T> items(List<S> values, Function<S, T> mapper) {
+        return switch (values.size()) {
+            case 0 -> List.of();
+            case 1 -> List.of(mapper.apply(values.getFirst()));
+            default -> values.stream().map(mapper).toList();
+        };
     }
 
     private static SelectItem toSelectItem(SqlExpression expression) {

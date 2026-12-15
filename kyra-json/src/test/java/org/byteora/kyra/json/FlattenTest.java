@@ -9,6 +9,8 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FlattenTest {
 
@@ -42,6 +44,120 @@ public class FlattenTest {
         public Point first;
         @Flatten(prefix = "b_")
         public Point second;
+    }
+
+    @Reflect(annotationMetadata = true)
+    public static final class Nested {
+        @Flatten(prefix = "p_")
+        public TwoPoints points;
+        @Flatten(prefix = "extra_")
+        public Map<String, Integer> extras;
+    }
+
+    @Reflect(annotationMetadata = true)
+    public static final class Cycle {
+        @Flatten
+        public Cycle next;
+    }
+
+    @Reflect(annotationMetadata = true)
+    public static final class Ambiguous {
+        @Flatten
+        public Point first;
+        @Flatten
+        public Point second;
+    }
+
+    @Reflect(annotationMetadata = true)
+    public static final class NestedEnvelope {
+        @Flatten
+        public Map<String, Object> ext;
+        @Flatten
+        public Nested child;
+    }
+
+    @Reflect(annotationMetadata = true)
+    public static final class AliasEnvelope {
+        @org.byteora.kyra.core.annotation.Alias("external")
+        public String internal;
+        @Flatten
+        public Map<String, Object> extras;
+    }
+
+    @Reflect
+    public record TypedMessage(Msg<Point> message) {}
+
+    @Test
+    void erasedNullChildDoesNotSilentlyClaimDynamicKeysOnRead() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        Msg<Point> msg = new Msg<>();
+        msg.ext = Map.of("x", 42);
+        assertThrows(JsonException.class, () -> mapper.toJson(msg));
+        assertThrows(JsonException.class, () -> mapper.toJson(new TypedMessage(msg)));
+        msg.ext = Map.of("other", 1L);
+        TypedMessage typed = mapper.fromJson(mapper.toJson(new TypedMessage(msg)), TypedMessage.class);
+        assertEquals(msg.ext, typed.message().ext);
+        assertNull(typed.message().payload);
+    }
+
+    @Test
+    void mapKeysCannotPopulateAnAbsentChildOrAnOmittedProperty() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        Envelope envelope = new Envelope();
+        envelope.ext = Map.of("x", 42);
+        JsonException error = assertThrows(JsonException.class, () -> mapper.toJson(envelope));
+        assertTrue(error.getMessage().contains("x"), error::getMessage);
+        AliasEnvelope alias = new AliasEnvelope();
+        for (String key : java.util.List.of("internal", "external")) {
+            alias.extras = Map.of(key, "value");
+            assertThrows(JsonException.class, () -> mapper.toBytes(alias));
+        }
+        NestedEnvelope nested = new NestedEnvelope();
+        for (String key : java.util.List.of("p_a_x", "extra_count")) {
+            nested.ext = Map.of(key, 1);
+            assertThrows(JsonException.class, () -> mapper.writeTo(java.io.OutputStream.nullOutputStream(), nested));
+        }
+        nested.ext = Map.of("other", 1L);
+        NestedEnvelope copy = mapper.fromJson(mapper.toJson(nested), NestedEnvelope.class);
+        assertEquals(nested.ext, copy.ext);
+        assertNull(copy.child);
+    }
+
+    @Test
+    void nestedFlattenRoutesBeforeCatchAllAndKeepsAbsentBranchesNull() {
+        JsonMapper mapper = JsonMapper.builder().failOnUnknownProperties(true).build();
+        var type = new TypeRef<Msg<Nested>>() {};
+        String json = "{\"code\":20,\"other\":4,\"p_a_x\":7,\"p_a_y\":8,\"extra_count\":3}";
+        Msg<Nested> msg = mapper.fromJson(json, type);
+        assertEquals(Map.of("other", 4L), msg.ext);
+        assertEquals(7, msg.payload.points.first.x);
+        assertEquals(8, msg.payload.points.first.y);
+        assertNull(msg.payload.points.second);
+        assertEquals(Map.of("count", 3), msg.payload.extras);
+        assertEquals(json, mapper.toJson(msg));
+        assertNull(mapper.fromJson("{\"code\":20}", type).payload);
+        assertEquals(Map.of("count", 3), mapper.fromJson("{\"extra_count\":3}", type).payload.extras);
+        assertThrows(JsonException.class, () -> mapper.fromJson("{}", Cycle.class));
+    }
+
+    @Test
+    void duplicateNamesFailInsteadOfReplacingValues() {
+        JsonMapper mapper = JsonMapper.builder().build();
+        Map<Object, String> keys = new LinkedHashMap<>();
+        keys.put(1, "one");
+        keys.put("1", "two");
+        assertThrows(JsonException.class, () -> mapper.toJson(keys));
+        assertEquals("{\"1\":\"one\"}", mapper.toJson(Map.of(1, "one")));
+        Envelope envelope = new Envelope();
+        envelope.ext = Map.of("code", 99);
+        JsonException error = assertThrows(JsonException.class, () -> mapper.toBytes(envelope));
+        assertTrue(error.getMessage().contains("code"), error::getMessage);
+        envelope.body = new Point();
+        envelope.ext = Map.of("x", 42);
+        assertThrows(JsonException.class, () -> mapper.toJson(envelope));
+        assertThrows(JsonException.class, () -> mapper.fromJson("{\"x\":1,\"x\":2}", Object.class));
+        assertThrows(JsonException.class, () -> mapper.fromJson("{\"x\":1}", Ambiguous.class));
+        assertThrows(JsonException.class, () -> mapper.fromJson("{}", new TypeRef<Msg<Envelope>>() {}));
     }
 
     @Test

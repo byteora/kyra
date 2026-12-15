@@ -2,9 +2,11 @@ package org.byteora.kyra.orm.runtime;
 
 import org.byteora.kyra.core.runtime.AnnotationMeta;
 import org.byteora.kyra.orm.query.Paging;
+import org.byteora.kyra.orm.query.QueryDefinition;
 import org.byteora.kyra.orm.xml.SqlCommandType;
 
 import java.util.Objects;
+import java.util.function.Supplier;
 
 public final class SqlExecutionContext {
     private static final AnnotationMeta[] NO_ANNOTATIONS = new AnnotationMeta[0];
@@ -14,7 +16,7 @@ public final class SqlExecutionContext {
     private final String statementId;
     private final SqlCommandType commandType;
     private final Paging paging;
-    private final SqlRequest countRequest;
+    private final Supplier<SqlRequest> countRequest;
     private final AnnotationMeta[] mapperMethodAnnotations;
     private final boolean interceptorEnabled;
 
@@ -24,7 +26,7 @@ public final class SqlExecutionContext {
         this.statementId = builder.statementId;
         this.commandType = builder.commandType;
         this.paging = builder.paging;
-        this.countRequest = builder.countRequest;
+        this.countRequest = builder.countQuery == null ? builder.countRequest : lazyCount(sqlExecutor, builder.countQuery);
         // The supplied array originates from generated mapper code and is treated as immutable, so it
         // is referenced directly here; external reads are protected by cloning in the getter.
         this.mapperMethodAnnotations = builder.mapperMethodAnnotations == null || builder.mapperMethodAnnotations.length == 0
@@ -46,21 +48,22 @@ public final class SqlExecutionContext {
     }
 
     public SqlExecutionContext withSqlExecutor(SqlExecutor sqlExecutor) {
-        return toBuilder().sqlExecutor(sqlExecutor).build();
+        return this.sqlExecutor == sqlExecutor ? this : toBuilder().sqlExecutor(sqlExecutor).build();
     }
 
     public SqlExecutionContext withoutInterceptors() {
-        return toBuilder().interceptorEnabled(false).build();
+        return interceptorEnabled ? toBuilder().interceptorEnabled(false).build() : this;
     }
 
     private Builder toBuilder() {
-        return builder(commandType)
+        Builder copy = builder(commandType)
                 .sqlExecutor(sqlExecutor)
                 .mapper(mapperType, statementId)
                 .paging(paging)
-                .countRequest(countRequest)
                 .annotations(mapperMethodAnnotations)
                 .interceptorEnabled(interceptorEnabled);
+        copy.countRequest = countRequest;
+        return copy;
     }
 
     public SqlExecutor getSqlExecutor() {
@@ -87,8 +90,9 @@ public final class SqlExecutionContext {
         return paging;
     }
 
+    /** Original, pre-interceptor count for custom paging implementations. */
     public SqlRequest getCountRequest() {
-        return countRequest;
+        return countRequest == null ? null : countRequest.get();
     }
 
     public boolean isInterceptorEnabled() {
@@ -122,7 +126,8 @@ public final class SqlExecutionContext {
         private Class<?> mapperType;
         private String statementId;
         private Paging paging;
-        private SqlRequest countRequest;
+        private Supplier<SqlRequest> countRequest;
+        private QueryDefinition countQuery;
         private AnnotationMeta[] mapperMethodAnnotations = NO_ANNOTATIONS;
         private boolean interceptorEnabled = true;
 
@@ -147,7 +152,15 @@ public final class SqlExecutionContext {
         }
 
         public Builder countRequest(SqlRequest countRequest) {
-            this.countRequest = countRequest;
+            this.countRequest = countRequest == null ? null : () -> countRequest;
+            this.countQuery = null;
+            return this;
+        }
+
+        /** Defer the legacy model rewrite until a custom paging implementation requests it. */
+        public Builder countQuery(QueryDefinition definition) {
+            this.countQuery = definition;
+            this.countRequest = null;
             return this;
         }
 
@@ -164,5 +177,19 @@ public final class SqlExecutionContext {
         public SqlExecutionContext build() {
             return new SqlExecutionContext(this);
         }
+    }
+
+    private static Supplier<SqlRequest> lazyCount(SqlExecutor executor, QueryDefinition query) {
+        return new Supplier<>() {
+            private SqlRequest request;
+
+            @Override
+            public synchronized SqlRequest get() {
+                if (request == null) {
+                    request = executor.getSqlGenerator().rewriteCount(query, executor.getDbType());
+                }
+                return request;
+            }
+        };
     }
 }

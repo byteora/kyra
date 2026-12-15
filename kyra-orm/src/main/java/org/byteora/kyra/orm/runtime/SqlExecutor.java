@@ -1,8 +1,10 @@
 package org.byteora.kyra.orm.runtime;
 
 import org.byteora.kyra.core.runtime.RuntimeTypes;
+import org.byteora.kyra.orm.runtime.internal.OrderedBatch;
 
 import java.lang.reflect.Type;
+import java.util.ArrayList;
 import java.util.List;
 
 public interface SqlExecutor {
@@ -30,6 +32,44 @@ public interface SqlExecutor {
 
     int[] executeBatch(String sql, List<Object[]> batchArgs);
 
+    /**
+     * Executes a bounded chunk in input order. A successful JDBC statement with
+     * unknown row count counts as one. Legacy executors receive adjacent runs.
+     */
+    default int executeOrderedBatch(List<SqlRequest> requests) {
+        return executeOrderedBatch(requests, SqlExecutionContext.update(this));
+    }
+
+    /** Preserves the caller's command type and mapper identity for interceptors. */
+    default int executeOrderedBatch(List<SqlRequest> requests, SqlExecutionContext context) {
+        if (requests == null || requests.isEmpty()) {
+            return 0;
+        }
+        var batches = new ArrayList<OrderedBatch>();
+        for (SqlRequest request : requests) {
+            OrderedBatch.append(batches, request);
+        }
+        int total = 0;
+        for (OrderedBatch batch : batches) {
+            total += OrderedBatch.affectedRows(executeBatch(batch.sql(), batch.args(), context));
+        }
+        return total;
+    }
+
+    default <T> T updateAndReturnGeneratedKey(String sql, Object[] args, SqlExecutionContext context, Class<T> resultType) {
+        return updateAndReturnGeneratedKey(sql, args, resultType);
+    }
+
+    /** Unqualified mapper updates and deletes are rejected unless this returns true. */
+    default boolean allowsUnqualifiedWrites() {
+        return false;
+    }
+
+    /** Maximum statements per ordered batch. Values below one are treated as one. */
+    default int writeBatchSize() {
+        return 512;
+    }
+
     TypeConverter getTypeConverter();
 
     void setTypeConverter(TypeConverter typeConverter);
@@ -51,6 +91,13 @@ public interface SqlExecutor {
     default <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Type elementType) {
         return selectList(sql, args, context, (Class<T>) RuntimeTypes.rawClass(elementType));
     }
+
+    /**
+     * Visits rows in query order. Zero uses the driver's default fetch size.
+     * Implementations must stop when the handler throws and release query resources.
+     */
+    <T, E extends Exception> void forEach(String sql, Object[] args, SqlExecutionContext context,
+                                         Type elementType, int fetchSize, RowHandler<? super T, E> handler) throws E;
 
     int update(String sql, Object[] args, SqlExecutionContext context);
 

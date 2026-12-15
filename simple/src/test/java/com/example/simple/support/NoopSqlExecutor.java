@@ -2,6 +2,7 @@ package com.example.simple.support;
 
 import org.byteora.kyra.orm.runtime.DbType;
 import org.byteora.kyra.orm.runtime.IdGenerator;
+import org.byteora.kyra.orm.runtime.RowHandler;
 import org.byteora.kyra.orm.runtime.RowMapper;
 import org.byteora.kyra.orm.runtime.SqlExecutionContext;
 import org.byteora.kyra.orm.runtime.SqlExecutor;
@@ -9,6 +10,7 @@ import org.byteora.kyra.orm.runtime.SqlGenerator;
 import org.byteora.kyra.orm.runtime.SqlPagingSupport;
 import org.byteora.kyra.orm.runtime.TypeConverter;
 
+import java.lang.reflect.Type;
 import java.util.List;
 
 public final class NoopSqlExecutor implements SqlExecutor {
@@ -66,6 +68,12 @@ public final class NoopSqlExecutor implements SqlExecutor {
     @Override
     public <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Class<T> resultType) {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public <T, E extends Exception> void forEach(String sql, Object[] args, SqlExecutionContext context,
+                                                Type elementType, int fetchSize, RowHandler<? super T, E> handler) {
+        // Empty result set.
     }
 
     @Override

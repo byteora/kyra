@@ -12,6 +12,10 @@ final class ConditionNodes {
     }
 
     record ValueCondition(SqlExpression left, String operator, Object value) implements ConditionNode {
+        ValueCondition {
+            left = Expressions.reference(left);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
             left.appendTo(context);
@@ -21,6 +25,11 @@ final class ConditionNodes {
     }
 
     record ExpressionCondition(SqlExpression left, String operator, SqlExpression right) implements ConditionNode {
+        ExpressionCondition {
+            left = Expressions.reference(left);
+            right = Expressions.reference(right);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
             left.appendTo(context);
@@ -30,6 +39,10 @@ final class ConditionNodes {
     }
 
     record NullCondition(SqlExpression expression, boolean negated) implements ConditionNode {
+        NullCondition {
+            expression = Expressions.reference(expression);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
             expression.appendTo(context);
@@ -39,21 +52,63 @@ final class ConditionNodes {
 
     record InCondition(SqlExpression expression, String operator, Collection<?> items,
                        boolean whenEmptyAlwaysTrue) implements ConditionNode {
+        InCondition {
+            expression = Expressions.reference(expression);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
             if (items.isEmpty()) {
                 context.sql().append(whenEmptyAlwaysTrue ? "1 = 1" : "1 = 0");
                 return;
             }
+            int chunk = 1_000;
+            if (items.size() <= chunk) {
+                appendGroup(context, items);
+                return;
+            }
+            // Render the expression once. A value expression can carry its own bindings.
+            int argStart = context.args().size();
+            var sql = context.sql();
+            int sqlStart = sql.length();
+            expression.appendTo(context);
+            String rendered = sql.substring(sqlStart);
+            var expressionArgs = List.copyOf(context.args().subList(argStart, context.args().size()));
+            sql.setLength(sqlStart);
+            context.args().subList(argStart, context.args().size()).clear();
+            String joiner = "NOT IN".equals(operator) ? " AND " : " OR ";
+            sql.append('(');
+            var iterator = items.iterator();
+            boolean first = true;
+            while (iterator.hasNext()) {
+                if (!first) sql.append(joiner);
+                first = false;
+                sql.append(rendered).append(' ').append(operator).append(" (");
+                context.args().addAll(expressionArgs);
+                for (int count = 0; count < chunk && iterator.hasNext(); count++) {
+                    if (count > 0) sql.append(", ");
+                    sql.append('?');
+                    context.args().add(iterator.next());
+                }
+                sql.append(')');
+            }
+            sql.append(')');
+        }
+
+        private void appendGroup(RenderContext context, Collection<?> values) {
             expression.appendTo(context);
             context.sql().append(' ').append(operator).append(" (")
-                    .append(items.stream().map(e -> "?").collect(Collectors.joining(", ")));
+                    .append(values.stream().map(e -> "?").collect(Collectors.joining(", ")));
             context.sql().append(')');
-            context.args().addAll(items);
+            context.args().addAll(values);
         }
     }
 
     record BetweenCondition(SqlExpression expression, Object start, Object end) implements ConditionNode {
+        BetweenCondition {
+            expression = Expressions.reference(expression);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
             expression.appendTo(context);

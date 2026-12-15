@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -71,6 +72,30 @@ public class ReflectorRegistryTest {
         assertEquals(index, ReflectorRegistry.indexOf(Alpha.class));
         assertSame(replacement, ReflectorRegistry.get(index));
         assertEquals(2, ReflectorRegistry.size());
+    }
+
+    @Test
+    void lazyInstallationShouldMergeManualEntriesAndReplayServicesAfterClear() {
+        Reflector<Beta> manual = GeneratedReflectors.load(Beta.class);
+        ReflectorRegistry.register(Object.class, manual);
+        ReflectorRegistry.register(Beta.class, manual);
+
+        assertEquals(3, ReflectorRegistry.size());
+        assertSame(manual, ReflectorRegistry.get(0));
+        assertEquals(1, ReflectorRegistry.indexOf(Beta.class));
+        assertEquals(2, ReflectorRegistry.indexOf(Alpha.class));
+        Reflector<Beta> installed = ReflectorRegistry.get(Beta.class);
+        assertNotSame(manual, installed);
+        assertSame(installed, ReflectorRegistry.get(1));
+        assertSame(installed, ReflectorRegistry.get(Beta.class.getName()));
+
+        ReflectorRegistry.installAll();
+        assertNotSame(installed, ReflectorRegistry.get(1));
+        assertSame(manual, ReflectorRegistry.get(Object.class));
+        ReflectorRegistry.clear();
+        assertNull(ReflectorRegistry.get(Object.class));
+        assertEquals(0, ReflectorRegistry.indexOf(Alpha.class));
+        assertEquals(1, ReflectorRegistry.indexOf(Beta.class));
     }
 
     @Test

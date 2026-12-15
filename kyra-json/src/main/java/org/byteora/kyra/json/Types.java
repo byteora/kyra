@@ -1,6 +1,7 @@
 package org.byteora.kyra.json;
 
 import org.byteora.kyra.core.runtime.RuntimeTypes;
+import org.byteora.kyra.core.runtime.ReflectorRegistry;
 
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
@@ -87,6 +88,24 @@ final class Types {
         }
     }
 
+    // Generated variables have names but no declaring class. Restore that identity once per
+    // plan, including variables inside collections, so Child<T> and Base<T> cannot collide.
+    static Type declaredType(Type type, Class<?> owner, String fieldName) {
+        if (type instanceof Class<?>) return type;
+        if (fieldName != null) {
+            for (Class<?> parent = owner.getSuperclass(); parent != null && parent != Object.class;
+                 parent = parent.getSuperclass()) {
+                var reflector = ReflectorRegistry.get(parent);
+                if (reflector != null && reflector.hasField(fieldName)) owner = parent;
+            }
+        }
+        TypeVariable<?>[] parameters = owner.getTypeParameters();
+        if (parameters.length == 0) return type;
+        Map<TypeVariable<?>, Type> declarations = new HashMap<>();
+        for (var variable : parameters) declarations.put(variable, variable);
+        return resolve(type, declarations);
+    }
+
     static Type resolve(Type type, Map<TypeVariable<?>, Type> variables) {
         if (type instanceof TypeVariable<?> typeVariable) {
             return resolveTypeVariable(typeVariable, variables);
@@ -140,13 +159,10 @@ final class Types {
 
     private static Type lookupTypeVariable(TypeVariable<?> typeVariable, Map<TypeVariable<?>, Type> variables) {
         Type direct = variables.get(typeVariable);
-        if (direct != null) {
+        if (direct != null || typeVariable.getGenericDeclaration() != RuntimeTypes.class) {
             return direct;
         }
-        // Processor-generated type variables (RuntimeTypes.typeVariable) are not identity- or
-        // hashCode-compatible with the JDK reflection type variables used as map keys, so fall
-        // back to matching by name. Each map is built from a single declaration's type
-        // parameters, where names are unique.
+        // Only processor-generated variables need the name fallback.
         String name = typeVariable.getName();
         for (Map.Entry<TypeVariable<?>, Type> entry : variables.entrySet()) {
             if (entry.getKey().getName().equals(name)) {

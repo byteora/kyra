@@ -2,6 +2,9 @@ package org.byteora.kyra.orm;
 
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -25,6 +28,73 @@ import org.byteora.kyra.orm.query.QueryWrapper;
 class QueryWrapperTest {
     private final DefaultSqlGenerator sqlGenerator = new DefaultSqlGenerator();
     private final DSLContext dsl = new DSLContext(new RecordingSqlExecutor());
+
+    @Test
+    void h2ReservedIdentifiersWorkInWritesAndPagedReads() throws SQLException {
+        var users = new TestUserTable("user", null);
+        var insert = sqlGenerator.renderInsert(users, List.of("value", "offset"), List.of(42, 1), DbType.H2);
+        var query = sqlGenerator.renderQuery(dsl.query(Integer.class)
+                .select(users.columnRef("value").as("limit")).from(users)
+                .where(users.columnRef("offset").eq(1)).limit(1).toDefinition(), DbType.H2);
+        try (var connection = DriverManager.getConnection("jdbc:h2:mem:");
+             var statement = connection.createStatement()) {
+            statement.execute("create table \"user\" (\"value\" int, \"offset\" int)");
+            try (var write = connection.prepareStatement(insert.sql())) {
+                write.setObject(1, insert.args()[0]);
+                write.setObject(2, insert.args()[1]);
+                assertEquals(1, write.executeUpdate());
+            }
+            try (var read = connection.prepareStatement(query.sql())) {
+                read.setObject(1, query.args()[0]);
+                read.setObject(2, query.args()[1]);
+                try (var result = read.executeQuery()) {
+                    result.next();
+                    assertEquals(42, result.getInt("limit"));
+                }
+            }
+        }
+    }
+
+    @Test
+    void disabledGroupsSkipTheirCallbacks() {
+        var users = TestUserTable.USERS;
+        var request = sqlGenerator.renderQuery(dsl.query(Object.class).selectAll().from(users)
+                .where(w -> w.eq(users.ID, 1L)
+                        .and(false, group -> { throw new AssertionError("disabled AND"); })
+                        .or(false, group -> { throw new AssertionError("disabled OR"); })
+                        .not(false, group -> { throw new AssertionError("disabled NOT"); }))
+                .toDefinition(), DbType.MYSQL);
+        assertEquals("SELECT * FROM users WHERE id = ?", request.sql());
+        assertArrayEquals(new Object[]{1L}, request.args());
+    }
+
+    @Test
+    void groupAndPredicateOperandsReferenceAliasesWithoutRepeatingSelectBindings() {
+        var users = TestUserTable.USERS;
+        var bucket = Functions.ifElse(users.AGE.ge(18), "adult", "minor").as("bucket");
+        var total = Functions.count().as("total");
+        var named = Functions.count(users.NAME).as("named");
+        var request = sqlGenerator.renderQuery(dsl.query(Object.class)
+                .select(users.ID, bucket, total, named).from(users)
+                .groupBy(users.ID, bucket)
+                .having(h -> h.condition(total.gt(named)).ne(bucket, "minor").isNotNull(named))
+                .toDefinition(), DbType.MYSQL);
+        assertEquals("SELECT id, IF(age >= ?, ?, ?) AS bucket, COUNT(*) AS total, COUNT(name) AS named"
+                + " FROM users GROUP BY id, bucket HAVING total > named AND bucket <> ? AND named IS NOT NULL",
+                request.sql());
+        assertArrayEquals(new Object[]{18, "adult", "minor", "minor"}, request.args());
+    }
+
+    @Test
+    void forEachPassesFetchSizeAndVisitsRowsInOrder() {
+        var executor = new RecordingSqlExecutor();
+        var rows = new ArrayList<TestUser>();
+        new DSLContext(executor).query(TestUser.class).selectAll().from(TestUserTable.USERS)
+                .fetchSize(32).forEach(rows::add);
+        assertEquals(32, executor.lastFetchSize);
+        assertEquals(TestUser.class, executor.lastElementType);
+        assertEquals(executor.listResult, rows);
+    }
 
     @Test
     void predicateBuilderShouldRenderConditionalPredicates() {
@@ -698,6 +768,7 @@ class QueryWrapperTest {
         private String lastSql;
         private Object[] lastArgs;
         private Type lastElementType;
+        private int lastFetchSize;
 
         @Override
         public <T> T selectOne(String sql, Object[] args, Class<T> resultType) {
@@ -774,6 +845,15 @@ class QueryWrapperTest {
         @Override
         public <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Type elementType) {
             return selectList(sql, args, elementType);
+        }
+
+        @Override
+        public <T, E extends Exception> void forEach(String sql, Object[] args, SqlExecutionContext context,
+                                                    Type elementType, int fetchSize, RowHandler<? super T, E> handler) throws E {
+            lastFetchSize = fetchSize;
+            for (T row : this.<T>selectList(sql, args, context, elementType)) {
+                handler.accept(row);
+            }
         }
 
         @Override

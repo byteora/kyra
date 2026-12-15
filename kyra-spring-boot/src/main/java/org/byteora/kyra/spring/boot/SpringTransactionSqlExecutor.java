@@ -7,6 +7,7 @@ import org.springframework.jdbc.datasource.DataSourceUtils;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.util.Collection;
+import java.util.function.Supplier;
 
 public class SpringTransactionSqlExecutor extends DefaultSqlExecutor {
     public SpringTransactionSqlExecutor(DataSource dataSource) {
@@ -15,6 +16,11 @@ public class SpringTransactionSqlExecutor extends DefaultSqlExecutor {
 
     public void addInterceptor(Collection<SqlInterceptor> interceptors) {
         super.addInterceptor(interceptors);
+    }
+
+    @Override
+    public <T> T inTransaction(Supplier<T> work) {
+        throw new UnsupportedOperationException("Use Spring @Transactional or TransactionTemplate");
     }
 
     @Override

@@ -2,15 +2,18 @@ package org.byteora.kyra.excel;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.Objects;
+import java.util.function.IntFunction;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -19,28 +22,36 @@ final class XlsxWriter {
     }
 
     static void write(ExcelWorkbook workbook, OutputStream outputStream) throws IOException {
-        List<String> sheetNames = workbook.sheets().stream().map(ExcelSheet::name).toList();
+        var sheets = workbook.sheets().stream().map(ExcelSheet::info).toList();
         try (ZipOutputStream zip = new ZipOutputStream(outputStream, StandardCharsets.UTF_8)) {
-            put(zip, "[Content_Types].xml", contentTypes(sheetNames.size()));
-            put(zip, "_rels/.rels", packageRelationships());
-            put(zip, "docProps/core.xml", coreProperties());
-            put(zip, "docProps/app.xml", appProperties(sheetNames));
-            put(zip, "xl/workbook.xml", workbookXml(sheetNames));
-            put(zip, "xl/_rels/workbook.xml.rels", workbookRelationships(sheetNames.size()));
-            put(zip, "xl/styles.xml", stylesXml(workbook.styles()));
+            writeWorkbookParts(zip, sheets, workbook.styles(), workbook.date1904(), workbook.activeTab());
             for (int i = 0; i < workbook.sheets().size(); i++) {
-                put(zip, "xl/worksheets/sheet" + (i + 1) + ".xml", sheetXml(workbook.sheets().get(i)));
+                zip.putNextEntry(new ZipEntry("xl/worksheets/sheet" + (i + 1) + ".xml"));
+                writeSheet(workbook.sheets().get(i), new SheetXmlWriter(zip, i == workbook.activeTab()));
+                zip.closeEntry();
             }
         }
     }
 
-    static void put(ZipOutputStream zip, String name, String content) throws IOException {
+    static void writeWorkbookParts(
+            ZipOutputStream zip, List<ExcelWorkbook.SheetInfo> sheets, List<CellStyle> styles, boolean date1904, int activeTab
+    ) throws IOException {
+        put(zip, "[Content_Types].xml", contentTypes(sheets.size()));
+        put(zip, "_rels/.rels", packageRelationships());
+        put(zip, "docProps/core.xml", coreProperties());
+        put(zip, "docProps/app.xml", appProperties(sheets));
+        put(zip, "xl/workbook.xml", workbookXml(sheets, date1904, activeTab));
+        put(zip, "xl/_rels/workbook.xml.rels", workbookRelationships(sheets.size()));
+        put(zip, "xl/styles.xml", stylesXml(styles));
+    }
+
+    private static void put(ZipOutputStream zip, String name, String content) throws IOException {
         zip.putNextEntry(new ZipEntry(name));
         zip.write(content.getBytes(StandardCharsets.UTF_8));
         zip.closeEntry();
     }
 
-    static String contentTypes(int sheetCount) {
+    private static String contentTypes(int sheetCount) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
                 .append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
@@ -57,7 +68,7 @@ final class XlsxWriter {
         return xml.append("</Types>").toString();
     }
 
-    static String packageRelationships() {
+    private static String packageRelationships() {
         return xmlHeader()
                 + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
                 + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
@@ -66,7 +77,7 @@ final class XlsxWriter {
                 + "</Relationships>";
     }
 
-    static String coreProperties() {
+    private static String coreProperties() {
         String now = Instant.now().truncatedTo(ChronoUnit.SECONDS).toString();
         return xmlHeader()
                 + "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
@@ -81,11 +92,11 @@ final class XlsxWriter {
                 + "</cp:coreProperties>";
     }
 
-    static String appProperties(List<String> sheetNames) {
+    private static String appProperties(List<ExcelWorkbook.SheetInfo> sheets) {
         StringBuilder titles = new StringBuilder();
-        for (String sheetName : sheetNames) {
+        for (var sheet : sheets) {
             titles.append("<vt:lpstr>")
-                    .append(XmlSupport.escape(sheetName))
+                    .append(XmlSupport.escape(sheet.name()))
                     .append("</vt:lpstr>");
         }
         return xmlHeader()
@@ -96,9 +107,9 @@ final class XlsxWriter {
                 + "<ScaleCrop>false</ScaleCrop>"
                 + "<HeadingPairs><vt:vector size=\"2\" baseType=\"variant\">"
                 + "<vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant>"
-                + "<vt:variant><vt:i4>" + sheetNames.size() + "</vt:i4></vt:variant>"
+                + "<vt:variant><vt:i4>" + sheets.size() + "</vt:i4></vt:variant>"
                 + "</vt:vector></HeadingPairs>"
-                + "<TitlesOfParts><vt:vector size=\"" + sheetNames.size() + "\" baseType=\"lpstr\">"
+                + "<TitlesOfParts><vt:vector size=\"" + sheets.size() + "\" baseType=\"lpstr\">"
                 + titles
                 + "</vt:vector></TitlesOfParts>"
                 + "<LinksUpToDate>false</LinksUpToDate>"
@@ -108,25 +119,25 @@ final class XlsxWriter {
                 + "</Properties>";
     }
 
-    static String workbookXml(List<String> sheetNames) {
+    private static String workbookXml(List<ExcelWorkbook.SheetInfo> sheets, boolean date1904, int activeTab) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ")
                 .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
-                .append("<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"12000\" windowHeight=\"7200\"/></bookViews>")
+                .append(date1904 ? "<workbookPr date1904=\"1\"/>" : "")
+                .append("<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"12000\" windowHeight=\"7200\"")
+                .append(" activeTab=\"").append(activeTab).append("\"/></bookViews>")
                 .append("<sheets>");
-        for (int i = 0; i < sheetNames.size(); i++) {
-            xml.append("<sheet name=\"")
-                    .append(XmlSupport.escape(sheetNames.get(i)))
-                    .append("\" sheetId=\"")
-                    .append(i + 1)
-                    .append("\" r:id=\"rId")
-                    .append(i + 1)
-                    .append("\"/>");
+        for (int i = 0; i < sheets.size(); i++) {
+            var sheet = sheets.get(i);
+            xml.append("<sheet name=\"").append(XmlSupport.escape(sheet.name())).append('"')
+                    .append(" sheetId=\"").append(i + 1).append('"');
+            if (!sheet.visible()) xml.append(" state=\"").append(sheet.state()).append('"');
+            xml.append(" r:id=\"rId").append(i + 1).append("\"/>");
         }
         return xml.append("</sheets><calcPr calcId=\"0\" fullCalcOnLoad=\"1\"/></workbook>").toString();
     }
 
-    static String workbookRelationships(int sheetCount) {
+    private static String workbookRelationships(int sheetCount) {
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
         int relationshipId = 1;
@@ -143,142 +154,157 @@ final class XlsxWriter {
         return xml.append("</Relationships>").toString();
     }
 
-    private static String sheetXml(ExcelSheet sheet) {
-        addMergedShadowCells(sheet);
-        List<ExcelCell> cells = sheet.cells().stream()
-                .filter(cell -> cell.value() != null || cell.formula().isPresent() || isMergedShadowCell(sheet, cell))
-                .sorted(Comparator.comparingInt(ExcelCell::row).thenComparingInt(ExcelCell::column))
-                .toList();
-        String dimension = cells.isEmpty() ? "A1" : "A1:" + cells.getLast().reference();
-        Map<Integer, List<ExcelCell>> rows = new TreeMap<>();
-        for (ExcelCell cell : cells) {
-            rows.computeIfAbsent(cell.row(), ignored -> new ArrayList<>()).add(cell);
+    private static void writeSheet(ExcelSheet sheet, SheetXmlWriter writer) throws IOException {
+        List<ExcelCell> cells = new ArrayList<>();
+        int minRow = CellRef.MAX_ROW, minColumn = CellRef.MAX_COLUMN;
+        int maxRow = 0, maxColumn = 0;
+        for (ExcelCell cell : sheet.cells()) {
+            if (cell.value() == null && cell.formula().isEmpty() && cell.styleIndex() == 0) {
+                continue;
+            }
+            cells.add(cell);
+            minRow = Math.min(minRow, cell.row());
+            minColumn = Math.min(minColumn, cell.column());
+            maxRow = Math.max(maxRow, cell.row());
+            maxColumn = Math.max(maxColumn, cell.column());
         }
+        for (CellRange range : sheet.mergedRegions()) {
+            writer.addMerge(range);
+            minRow = Math.min(minRow, range.firstRow());
+            minColumn = Math.min(minColumn, range.firstColumn());
+            maxRow = Math.max(maxRow, range.lastRow());
+            maxColumn = Math.max(maxColumn, range.lastColumn());
+        }
+        cells.sort(Comparator.comparingInt(ExcelCell::row).thenComparingInt(ExcelCell::column));
+        var formulas = new FormulaCache(cells, sheet.mergedRegions());
+        String dimension = maxRow == 0 ? "A1" : CellRef.toReference(minRow, minColumn);
+        if (maxRow > minRow || maxColumn > minColumn) {
+            dimension += ":" + CellRef.toReference(maxRow, maxColumn);
+        }
+        writer.start(dimension, sheet);
+        var heights = sheet.rowHeights();
+        int index = 0;
+        var usedRows = sheet.usedRows();
+        while (usedRows.hasNext()) {
+            int row = usedRows.nextInt();
+            writer.startRow(row, heights.get(row), sheet.hiddenRow(row));
+            while (index < cells.size() && cells.get(index).row() == row) {
+                writer.cell(cells.get(index++), formulas);
+            }
+            writer.endRow();
+        }
+        writer.finish(sheet.mergedRegions());
+    }
 
-        StringBuilder xml = new StringBuilder(xmlHeader())
-                .append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ")
-                .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
-                .append("<dimension ref=\"").append(dimension).append("\"/>")
-                .append("<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\"><selection activeCell=\"A1\" sqref=\"A1\"/></sheetView></sheetViews>")
-                .append("<sheetFormatPr defaultRowHeight=\"15\"/>");
+    static void appendSheetStart(StringBuilder xml, String dimension, ExcelSheet sheet, boolean selected) {
+        appendSheetStart(xml, dimension, selected);
         appendColumns(xml, sheet);
         xml.append("<sheetData>");
-        for (Map.Entry<Integer, List<ExcelCell>> row : rows.entrySet()) {
-            appendRowStart(xml, sheet, row.getKey());
-            for (ExcelCell cell : row.getValue()) {
-                appendCell(xml, sheet, cell);
-            }
-            xml.append("</row>");
+    }
+
+    static void appendSheetStart(StringBuilder xml, String dimension, Map<Integer, Double> columnWidths,
+                                 BitSet hiddenColumns, boolean selected) {
+        appendSheetStart(xml, dimension, selected);
+        appendColumns(xml, columnWidths, hiddenColumns);
+        xml.append("<sheetData>");
+    }
+
+    private static void appendSheetStart(StringBuilder xml, String dimension, boolean selected) {
+        xml.append(xmlHeader())
+                .append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" ")
+                .append("xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+        if (dimension != null) {
+            xml.append("<dimension ref=\"").append(dimension).append("\"/>");
         }
-        xml.append("</sheetData>");
-        if (!sheet.mergedRegions().isEmpty()) {
-            xml.append("<mergeCells count=\"").append(sheet.mergedRegions().size()).append("\">");
-            for (CellRange range : sheet.mergedRegions()) {
-                xml.append("<mergeCell ref=\"").append(range.reference()).append("\"/>");
-            }
-            xml.append("</mergeCells>");
-        }
-        return xml.append("</worksheet>").toString();
+        xml.append("<sheetViews><sheetView");
+        if (selected) xml.append(" tabSelected=\"1\"");
+        xml.append(" workbookViewId=\"0\"><selection activeCell=\"A1\" sqref=\"A1\"/></sheetView></sheetViews>")
+                .append("<sheetFormatPr defaultRowHeight=\"15\"/>");
     }
 
     private static void appendColumns(StringBuilder xml, ExcelSheet sheet) {
-        if (sheet.columnWidths().isEmpty()) {
-            return;
-        }
+        BitSet hidden = sheet.hiddenColumns();
+        BitSet present = (BitSet) hidden.clone();
+        sheet.markWidthColumns(present);
+        appendColumns(xml, present, sheet::widthAt, hidden);
+    }
+
+    private static void appendColumns(StringBuilder xml, Map<Integer, Double> widths, BitSet hidden) {
+        if (widths.isEmpty() && hidden.isEmpty()) return;
+        BitSet present = (BitSet) hidden.clone();
+        widths.keySet().forEach(present::set);
+        appendColumns(xml, present, widths::get, hidden);
+    }
+
+    private static void appendColumns(StringBuilder xml, BitSet present, IntFunction<Double> widths, BitSet hidden) {
+        if (present.isEmpty()) return;
         xml.append("<cols>");
-        for (Map.Entry<Integer, Double> entry : sheet.columnWidths().entrySet()) {
-            xml.append("<col min=\"")
-                    .append(entry.getKey())
-                    .append("\" max=\"")
-                    .append(entry.getKey())
-                    .append("\" width=\"")
-                    .append(formatDouble(entry.getValue()))
-                    .append("\" customWidth=\"1\"/>");
+        for (int first = present.nextSetBit(1); first >= 0; ) {
+            Double width = widths.apply(first);
+            boolean isHidden = hidden.get(first);
+            int last = first;
+            while (present.get(last + 1) && hidden.get(last + 1) == isHidden
+                    && Objects.equals(width, widths.apply(last + 1))) last++;
+            xml.append("<col min=\"").append(first).append("\" max=\"").append(last).append('"');
+            if (width != null) xml.append(" width=\"").append(formatNumber(width)).append("\" customWidth=\"1\"");
+            if (isHidden) xml.append(" hidden=\"1\"");
+            xml.append("/>");
+            first = present.nextSetBit(last + 1);
         }
         xml.append("</cols>");
     }
 
-    private static void appendRowStart(StringBuilder xml, ExcelSheet sheet, int row) {
+    static void appendRowStart(StringBuilder xml, int row, Double height, boolean hidden) {
         xml.append("<row r=\"").append(row).append("\"");
-        Double height = sheet.rowHeights().get(row);
+        if (hidden) xml.append(" hidden=\"1\"");
         if (height != null) {
             xml.append(" ht=\"")
-                    .append(formatDouble(height))
+                    .append(formatNumber(height))
                     .append("\" customHeight=\"1\"");
         }
         xml.append(">");
     }
 
-    private static void addMergedShadowCells(ExcelSheet sheet) {
-        for (CellRange range : sheet.mergedRegions()) {
-            for (int row = range.firstRow(); row <= range.lastRow(); row++) {
-                for (int column = range.firstColumn(); column <= range.lastColumn(); column++) {
-                    boolean topLeft = row == range.firstRow() && column == range.firstColumn();
-                    if (!topLeft) {
-                        sheet.cell(row, column);
-                    }
-                }
-            }
+    static void appendCellStart(StringBuilder xml, int row, int column, int styleIndex) {
+        xml.append("<c r=\"");
+        CellRef.appendReference(xml, row, column);
+        xml.append("\"");
+        if (styleIndex > 0) {
+            xml.append(" s=\"").append(styleIndex).append("\"");
         }
     }
 
-    private static boolean isMergedShadowCell(ExcelSheet sheet, ExcelCell cell) {
-        for (CellRange range : sheet.mergedRegions()) {
-            boolean insideRange = cell.row() >= range.firstRow()
-                    && cell.row() <= range.lastRow()
-                    && cell.column() >= range.firstColumn()
-                    && cell.column() <= range.lastColumn();
-            boolean topLeft = cell.row() == range.firstRow() && cell.column() == range.firstColumn();
-            if (insideRange && !topLeft) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void appendCell(StringBuilder xml, ExcelSheet sheet, ExcelCell cell) {
-        Object value = cell.value();
-        xml.append("<c r=\"").append(cell.reference()).append("\"");
-        if (cell.styleIndex() > 0) {
-            xml.append(" s=\"").append(cell.styleIndex()).append("\"");
-        }
-        if (isMergedShadowCell(sheet, cell)) {
-            xml.append("/>");
-            return;
-        }
-        if (cell.formula().isEmpty() && value instanceof String) {
-            xml.append(" t=\"inlineStr\"");
-        } else if (cell.formula().isEmpty() && value instanceof Boolean) {
+    static void appendCell(StringBuilder xml, int row, int column, int styleIndex, Object value, String formula) {
+        appendCellStart(xml, row, column, styleIndex);
+        if (value instanceof String) {
+            xml.append(formula == null ? " t=\"inlineStr\"" : " t=\"str\"");
+        } else if (value instanceof Boolean) {
             xml.append(" t=\"b\"");
+        } else if (value instanceof ExcelCell.ImportedLiteral literal) {
+            xml.append(" t=\"").append(literal.type()).append('"');
         }
         xml.append(">");
-        cell.formula().ifPresent(formula -> xml.append("<f>").append(XmlSupport.escape(formula)).append("</f>"));
-        if (cell.formula().isEmpty()) {
-            appendPlainValue(xml, value);
-        } else {
-            Number cachedValue = value instanceof Number number
-                    ? number
-                    : evaluateFormula(sheet, cell.formula().orElseThrow());
-            if (cachedValue != null) {
-                xml.append("<v>").append(formatNumber(cachedValue)).append("</v>");
-            }
-        }
-        xml.append("</c>");
-    }
-
-    private static void appendPlainValue(StringBuilder xml, Object value) {
-        if (value == null) {
-            return;
+        if (formula != null) {
+            xml.append("<f>").append(XmlSupport.escape(formula)).append("</f>");
         }
         if (value instanceof String string) {
-            appendInlineString(xml, string);
+            if (formula == null) {
+                appendInlineString(xml, string);
+            } else {
+                xml.append("<v>");
+                XmlSupport.appendCellText(xml, string);
+                xml.append("</v>");
+            }
         } else if (value instanceof Boolean bool) {
             xml.append("<v>").append(bool ? 1 : 0).append("</v>");
+        } else if (value instanceof ExcelCell.ImportedLiteral literal) {
+            xml.append("<v>").append(XmlSupport.escape(literal.literal())).append("</v>");
+        } else if (value instanceof ExcelCell.ImportedNumber number) {
+            xml.append("<v>").append(number.literal()).append("</v>");
         } else if (value instanceof Number number) {
             xml.append("<v>").append(formatNumber(number)).append("</v>");
-        } else {
-            xml.append("<v>").append(XmlSupport.escape(value.toString())).append("</v>");
         }
+        xml.append("</c>");
     }
 
     private static void appendInlineString(StringBuilder xml, String value) {
@@ -286,9 +312,9 @@ final class XlsxWriter {
         if (needsPreserveSpace(value)) {
             xml.append(" xml:space=\"preserve\"");
         }
-        xml.append(">")
-                .append(XmlSupport.escape(value))
-                .append("</t></is>");
+        xml.append('>');
+        XmlSupport.appendCellText(xml, value);
+        xml.append("</t></is>");
     }
 
     private static boolean needsPreserveSpace(String value) {
@@ -297,47 +323,22 @@ final class XlsxWriter {
                 || Character.isWhitespace(value.charAt(value.length() - 1)));
     }
 
-    private static Number evaluateFormula(ExcelSheet sheet, String formula) {
-        String normalized = formula.strip();
-        if (normalized.regionMatches(true, 0, "SUM(", 0, 4) && normalized.endsWith(")")) {
-            String rangeExpression = normalized.substring(4, normalized.length() - 1).strip();
-            try {
-                CellRange range = CellRange.parse(rangeExpression);
-                double sum = 0D;
-                boolean hasNumber = false;
-                for (int row = range.firstRow(); row <= range.lastRow(); row++) {
-                    for (int column = range.firstColumn(); column <= range.lastColumn(); column++) {
-                        Object value = sheet.findCell(row, column).map(ExcelCell::value).orElse(null);
-                        if (value instanceof Number number) {
-                            sum += number.doubleValue();
-                            hasNumber = true;
-                        }
-                    }
-                }
-                return hasNumber ? sum : null;
-            } catch (IllegalArgumentException ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
     static String formatNumber(Number number) {
-        double value = number.doubleValue();
-        if (value == Math.rint(value)) {
-            return Long.toString((long) value);
+        if (number instanceof BigDecimal decimal) {
+            return decimal.toPlainString();
+        }
+        if (number instanceof Double || number instanceof Float) {
+            Cell.requireFinite(number);
+            double value = number.doubleValue();
+            // Long.MAX_VALUE rounds up to 2^63 as a double, so the upper bound is exclusive.
+            if (value >= -0x1p63 && value < 0x1p63 && value == Math.rint(value)) {
+                return Long.toString((long) value);
+            }
         }
         return number.toString();
     }
 
-    static String formatDouble(double value) {
-        if (value == Math.rint(value)) {
-            return Long.toString((long) value);
-        }
-        return Double.toString(value);
-    }
-
-    static String stylesXml(List<CellStyle> styles) {
+    private static String stylesXml(List<CellStyle> styles) {
         StyleTable table = StyleTable.from(styles);
         StringBuilder xml = new StringBuilder(xmlHeader())
                 .append("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
@@ -346,14 +347,14 @@ final class XlsxWriter {
             for (Map.Entry<String, Integer> entry : table.customNumberFormats().entrySet()) {
                 xml.append("<numFmt numFmtId=\"")
                         .append(entry.getValue())
-                        .append("\" formatCode=\"")
-                        .append(XmlSupport.escape(entry.getKey()))
-                        .append("\"/>");
+                        .append("\" formatCode=\"");
+                XmlSupport.appendStringAttribute(xml, entry.getKey());
+                xml.append("\"/>");
             }
             xml.append("</numFmts>");
         }
         xml.append("<fonts count=\"").append(table.fonts().size()).append("\">");
-        for (FontStyle font : table.fonts()) {
+        for (FontStyle font : table.fonts().keySet()) {
             xml.append("<font>");
             if (font.bold()) {
                 xml.append("<b/>");
@@ -364,21 +365,21 @@ final class XlsxWriter {
             if (font.underline()) {
                 xml.append("<u/>");
             }
-            xml.append("<sz val=\"").append(formatFontSize(font.size())).append("\"/>");
+            xml.append("<sz val=\"").append(formatNumber(font.size())).append("\"/>");
             if (font.color() != null) {
                 xml.append("<color rgb=\"").append(font.color()).append("\"/>");
             }
-            xml.append("<name val=\"")
-                    .append(XmlSupport.escape(font.name()))
-                    .append("\"/><family val=\"2\"/></font>");
+            xml.append("<name val=\"");
+            XmlSupport.appendStringAttribute(xml, font.name());
+            xml.append("\"/><family val=\"2\"/></font>");
         }
         xml.append("</fonts>");
-        xml.append("<fills count=\"").append(table.fills().size()).append("\">")
+        xml.append("<fills count=\"").append(table.fills().size() + 2).append("\">")
                 .append("<fill><patternFill patternType=\"none\"/></fill>")
                 .append("<fill><patternFill patternType=\"gray125\"/></fill>");
-        for (int i = 2; i < table.fills().size(); i++) {
+        for (String color : table.fills().keySet()) {
             xml.append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"")
-                    .append(table.fills().get(i))
+                    .append(color)
                     .append("\"/><bgColor indexed=\"64\"/></patternFill></fill>");
         }
         xml.append("</fills>")
@@ -387,8 +388,8 @@ final class XlsxWriter {
                 .append("<cellXfs count=\"").append(styles.size()).append("\">");
         for (CellStyle style : styles) {
             int numFmtId = style.numberFormat() == null ? 0 : table.numberFormatId(style.numberFormat());
-            int fontId = table.fonts().indexOf(style.font());
-            int fillId = style.fillColor() == null ? 0 : table.fills().indexOf(style.fillColor());
+            int fontId = table.fonts().get(style.font());
+            int fillId = style.fillColor() == null ? 0 : table.fills().get(style.fillColor());
             boolean hasAlignment = style.horizontalAlignment() != null || style.verticalAlignment() != null || style.wrapText();
             xml.append("<xf numFmtId=\"")
                     .append(numFmtId)
@@ -429,74 +430,32 @@ final class XlsxWriter {
                 .toString();
     }
 
-    static String xmlHeader() {
+    private static String xmlHeader() {
         return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
     }
 
-    private static String formatFontSize(double size) {
-        if (size == Math.rint(size)) {
-            return Long.toString((long) size);
-        }
-        return Double.toString(size);
-    }
-
-    private record StyleTable(List<FontStyle> fonts, List<String> fills, Map<String, Integer> customNumberFormats) {
-        private static final Map<String, Integer> BUILT_IN_NUMBER_FORMATS = Map.ofEntries(
-                Map.entry("0", 1),
-                Map.entry("0.00", 2),
-                Map.entry("#,##0", 3),
-                Map.entry("#,##0.00", 4),
-                Map.entry("0%", 9),
-                Map.entry("0.00%", 10),
-                Map.entry("0.00E+00", 11),
-                Map.entry("# ?/?", 12),
-                Map.entry("# ??/??", 13),
-                Map.entry("m/d/yy", 14),
-                Map.entry("d-mmm-yy", 15),
-                Map.entry("d-mmm", 16),
-                Map.entry("mmm-yy", 17),
-                Map.entry("h:mm AM/PM", 18),
-                Map.entry("h:mm:ss AM/PM", 19),
-                Map.entry("h:mm", 20),
-                Map.entry("h:mm:ss", 21),
-                Map.entry("m/d/yy h:mm", 22),
-                Map.entry("#,##0 ;(#,##0)", 37),
-                Map.entry("#,##0 ;[Red](#,##0)", 38),
-                Map.entry("#,##0.00;(#,##0.00)", 39),
-                Map.entry("#,##0.00;[Red](#,##0.00)", 40),
-                Map.entry("mm:ss", 45),
-                Map.entry("[h]:mm:ss", 46),
-                Map.entry("mmss.0", 47),
-                Map.entry("##0.0E+0", 48),
-                Map.entry("@", 49)
-        );
-
+    private record StyleTable(Map<FontStyle, Integer> fonts, Map<String, Integer> fills,
+                              Map<String, Integer> customNumberFormats) {
         static StyleTable from(List<CellStyle> styles) {
-            List<FontStyle> fonts = new ArrayList<>();
-            List<String> fills = new ArrayList<>();
+            Map<FontStyle, Integer> fonts = new LinkedHashMap<>();
+            Map<String, Integer> fills = new LinkedHashMap<>();
             Map<String, Integer> customNumberFormats = new LinkedHashMap<>();
-            fonts.add(FontStyle.DEFAULT);
-            fills.add(null);
-            fills.add(null);
-            int nextNumberFormatId = 164;
+            fonts.put(FontStyle.DEFAULT, 0);
             for (CellStyle style : styles) {
-                if (!fonts.contains(style.font())) {
-                    fonts.add(style.font());
+                fonts.putIfAbsent(style.font(), fonts.size());
+                if (style.fillColor() != null) {
+                    // XLSX reserves fill IDs 0 and 1 for none and gray125.
+                    fills.putIfAbsent(style.fillColor(), fills.size() + 2);
                 }
-                if (style.fillColor() != null && !fills.contains(style.fillColor())) {
-                    fills.add(style.fillColor());
-                }
-                if (style.numberFormat() != null
-                        && !BUILT_IN_NUMBER_FORMATS.containsKey(style.numberFormat())
-                        && !customNumberFormats.containsKey(style.numberFormat())) {
-                    customNumberFormats.put(style.numberFormat(), nextNumberFormatId++);
+                if (style.numberFormat() != null && StyleRegistry.builtInId(style.numberFormat()) == null) {
+                    customNumberFormats.putIfAbsent(style.numberFormat(), 164 + customNumberFormats.size());
                 }
             }
             return new StyleTable(fonts, fills, customNumberFormats);
         }
 
         int numberFormatId(String numberFormat) {
-            Integer builtIn = BUILT_IN_NUMBER_FORMATS.get(numberFormat);
+            Integer builtIn = StyleRegistry.builtInId(numberFormat);
             if (builtIn != null) {
                 return builtIn;
             }

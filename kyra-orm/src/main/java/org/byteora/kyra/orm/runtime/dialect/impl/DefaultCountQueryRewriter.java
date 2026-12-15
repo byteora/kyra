@@ -1,133 +1,81 @@
 package org.byteora.kyra.orm.runtime.dialect.impl;
 
+import org.byteora.kyra.orm.runtime.DbType;
 import org.byteora.kyra.orm.runtime.SqlRequest;
 import org.byteora.kyra.orm.runtime.dialect.CountQueryRewriter;
 import org.byteora.kyra.orm.runtime.dialect.QueryModel;
 import org.byteora.kyra.orm.runtime.dialect.RenderContext;
+import org.byteora.kyra.orm.runtime.dialect.SqlDialect;
+import org.byteora.kyra.orm.runtime.internal.SqlText;
+
+import java.util.Arrays;
+import java.util.function.ToIntFunction;
 
 public final class DefaultCountQueryRewriter implements CountQueryRewriter {
-    private static final String COUNT_SUBQUERY_ALIAS = "_count";
-
     @Override
     public SqlRequest rewrite(QueryModel queryModel, RenderContext context) {
         SqlRequest query = context.dialect().queryRenderer().render(queryModel, context);
-        // count 与排序无关，去掉顶层 ORDER BY，避免 SQL Server 等不允许派生表内裸 ORDER BY 而报错
-        return wrapSubqueryCount(new SqlRequest(stripTrailingOrderBy(query.sql()), query.args()));
+        return rewrite(query.sql(), query.args(), context.dialect(), false, null);
     }
 
     @Override
     public SqlRequest rewriteRaw(String sql, Object[] args, RenderContext context) {
-        String normalized = normalizeSql(sql);
-        int fromIndex = topLevelKeywordIndex(normalized, " from ");
-        if (fromIndex < 0 || !canUseDirectCount(normalized, fromIndex)) {
-            // count 与排序无关，去掉顶层 ORDER BY，避免 SQL Server 等不允许派生表内裸 ORDER BY 而报错
-            return wrapSubqueryCount(new SqlRequest(stripTrailingOrderBy(normalized), args));
-        }
-        int cutIndex = firstPositive(
-                topLevelKeywordIndex(normalized, " order by "),
-                topLevelKeywordIndex(normalized, " limit "),
-                topLevelKeywordIndex(normalized, " offset ")
-        );
-        String fromClause = cutIndex < 0 ? normalized.substring(fromIndex) : normalized.substring(fromIndex, cutIndex);
-        String countSql = "select count(*)" + fromClause;
-        Object[] countArgs = sliceArgsForDirectCount(normalized, fromIndex, countSql, args);
-        if (countArgs == null) {
-            return wrapSubqueryCount(new SqlRequest(stripTrailingOrderBy(normalized), args));
-        }
-        return new SqlRequest(countSql, countArgs);
+        return rewriteRaw(sql, args, context, null);
     }
 
-    private static SqlRequest wrapSubqueryCount(SqlRequest query) {
-        return new SqlRequest(
-                "select count(*) from (" + query.sql() + ") " + COUNT_SUBQUERY_ALIAS,
-                query.args()
-        );
+    public SqlRequest rewriteRaw(String sql, Object[] args, RenderContext context,
+                                 ToIntFunction<String> projectionWidth) {
+        // Raw callers historically did not need a render context.
+        return rewrite(sql == null ? "" : sql.strip(), args == null ? new Object[0] : args,
+                context == null ? null : context.dialect(), true, projectionWidth);
     }
 
-    private static String stripTrailingOrderBy(String sql) {
-        int orderByIndex = topLevelKeywordIndex(sql, " order by ");
-        if (orderByIndex < 0) {
-            return sql;
+    private static SqlRequest rewrite(String sql, Object[] args, SqlDialect dialect, boolean allowDirect,
+                                      ToIntFunction<String> projectionWidth) {
+        DbType db = dialect == null ? null : dialect.dbType();
+        CountSqlScanner scan = new CountSqlScanner(sql, db);
+        String alias = db == DbType.ORACLE ? "kyra_count" : "_count";
+        if (dialect != null) {
+            alias = dialect.identifiers().quote(alias);
         }
-        int tailIndex = firstPositive(
-                topLevelKeywordIndex(sql, " limit "),
-                topLevelKeywordIndex(sql, " offset ")
-        );
-        int orderByEnd = tailIndex < 0 || tailIndex < orderByIndex ? sql.length() : tailIndex;
-        // 排序段含占位符时无法安全删除（会导致参数错位），保持原样
-        if (sql.indexOf('?', orderByIndex) >= 0 && sql.indexOf('?', orderByIndex) < orderByEnd) {
-            return sql;
+        if (!scan.scan(args.length)) {
+            // Unknown syntax or ambiguous '?' operators: never guess which arguments to drop.
+            return new SqlRequest("select count(*) from (" + SqlText.terminateLineComment(sql) + ") " + alias, args);
         }
-        String head = sql.substring(0, orderByIndex);
-        String tail = orderByEnd >= sql.length() ? "" : sql.substring(orderByEnd);
-        return head + tail;
-    }
-
-    private static boolean canUseDirectCount(String sql, int fromIndex) {
-        String selectClause = sql.substring(0, fromIndex).toLowerCase();
-        return topLevelKeywordIndex(sql, " group by ") < 0
-                && topLevelKeywordIndex(sql, " having ") < 0
-                && topLevelKeywordIndex(sql, " union ") < 0
-                && topLevelKeywordIndex(sql, " union all ") < 0
-                && !selectClause.contains(" distinct ");
-    }
-
-    private static int topLevelKeywordIndex(String sql, String keyword) {
-        String lower = sql.toLowerCase();
-        int depth = 0;
-        for (int i = 0; i <= lower.length() - keyword.length(); i++) {
-            char current = lower.charAt(i);
-            if (current == '(') {
-                depth++;
-                continue;
+        var order = scan.order();
+        var tail = scan.tail();
+        if (allowDirect && scan.direct()) {
+            var from = scan.from();
+            var cut = order == null ? tail : order;
+            String count = "select count(*) " + scan.fromClause(cut);
+            if (from.argsBefore() != 0 || cut.argsBefore() != args.length) {
+                args = Arrays.copyOfRange(args, from.argsBefore(), cut.argsBefore());
             }
-            if (current == ')') {
-                depth = Math.max(0, depth - 1);
-                continue;
-            }
-            if (depth == 0 && lower.startsWith(keyword, i)) {
-                return i;
-            }
+            return new SqlRequest(count, args);
         }
-        return -1;
-    }
 
-    private static int firstPositive(int... indexes) {
-        int result = -1;
-        for (int index : indexes) {
-            if (index < 0) {
-                continue;
-            }
-            if (result < 0 || index < result) {
-                result = index;
-            }
+        // A wrapped count has the same unpaged semantics as a direct count. Keep WITH outside
+        // the derived table and retain only arguments before the removed outer clauses.
+        String prefix = sql.substring(0, scan.select());
+        var cut = scan.stripOrder() ? order : tail;
+        String body = sql.substring(scan.select(), cut.previousEnd());
+        if (cut.argsBefore() != args.length) {
+            args = Arrays.copyOf(args, cut.argsBefore());
         }
-        return result;
-    }
-
-    private static String normalizeSql(String sql) {
-        return sql == null ? "" : sql.trim().replaceAll("\\s+", " ");
-    }
-
-    private static Object[] sliceArgsForDirectCount(String sql, int fromIndex, String countSql, Object[] args) {
-        Object[] source = args == null ? new Object[0] : args;
-        int projectionArgs = placeholderCount(sql.substring(0, fromIndex));
-        int countArgs = placeholderCount(countSql);
-        if (projectionArgs > source.length || projectionArgs + countArgs > source.length) {
-            return null;
+        // H2 rejects duplicate derived column names. Rename only at the table boundary so
+        // GROUP BY, HAVING and retained ORDER BY expressions can still use the original aliases.
+        int columns = scan.projectionColumns();
+        if (db == DbType.H2 && columns == 0 && projectionWidth != null) {
+            // '*' may stand for multiple columns. Prepare only the unpaged SELECT (including WITH).
+            columns = projectionWidth.applyAsInt(sql.substring(0, cut.previousEnd()));
         }
-        Object[] sliced = new Object[countArgs];
-        System.arraycopy(source, projectionArgs, sliced, 0, countArgs);
-        return sliced;
-    }
-
-    private static int placeholderCount(String sql) {
-        int count = 0;
-        for (int i = 0; i < sql.length(); i++) {
-            if (sql.charAt(i) == '?') {
-                count++;
+        if (db == DbType.H2 && columns > 1) {
+            var names = new StringBuilder(alias).append("(c1");
+            for (int i = 2; i <= columns; i++) {
+                names.append(",c").append(i);
             }
+            alias = names.append(')').toString();
         }
-        return count;
+        return new SqlRequest(prefix + "select count(*) from (" + body + ") " + alias, args);
     }
 }

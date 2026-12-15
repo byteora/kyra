@@ -1,8 +1,12 @@
 package org.byteora.kyra.orm.dynamic;
 
+import java.lang.reflect.Array;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 final class ExpressionEvaluator {
@@ -22,7 +26,7 @@ final class ExpressionEvaluator {
             return booleanValue;
         }
         if (value instanceof Number number) {
-            return number.doubleValue() != 0D;
+            return compareNumbers(number, 0L) != 0;
         }
         if (value instanceof CharSequence sequence) {
             return !sequence.isEmpty();
@@ -30,14 +34,50 @@ final class ExpressionEvaluator {
         if (value instanceof Iterable<?> iterable) {
             return iterable.iterator().hasNext();
         }
+        if (value instanceof Map<?, ?> map) {
+            return !map.isEmpty();
+        }
+        if (value.getClass().isArray()) {
+            return Array.getLength(value) != 0;
+        }
         return true;
     }
 
-    private static boolean equalsValue(Object left, Object right) {
+    static boolean equalsValue(Object left, Object right) {
         if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-            return Double.compare(leftNumber.doubleValue(), rightNumber.doubleValue()) == 0;
+            return compareNumbers(leftNumber, rightNumber) == 0;
         }
         return Objects.equals(left, right);
+    }
+
+    private static boolean smallInteger(Number n) {
+        return n instanceof Long || n instanceof Integer || n instanceof Short || n instanceof Byte;
+    }
+
+    private static BigInteger integer(Number n) {
+        return n instanceof BigInteger i ? i : BigInteger.valueOf(n.longValue());
+    }
+
+    private static BigDecimal decimal(Number n) {
+        if (n instanceof BigDecimal d) return d;
+        if (n instanceof BigInteger i) return new BigDecimal(i);
+        return smallInteger(n) ? BigDecimal.valueOf(n.longValue()) : new BigDecimal(n.toString());
+    }
+
+    private static int compareNumbers(Number left, Number right) {
+        if (smallInteger(left) && smallInteger(right)) {
+            return Long.compare(left.longValue(), right.longValue());
+        }
+        return decimal(left).compareTo(decimal(right));
+    }
+
+    private static Number literalNumber(String text) {
+        if (text.contains(".") || text.contains("e") || text.contains("E")) return new BigDecimal(text);
+        try {
+            return Long.valueOf(text);
+        } catch (NumberFormatException outsideLong) {
+            return new BigInteger(text);
+        }
     }
 
     private static boolean compare(Object left, Object right, String operator) {
@@ -46,7 +86,7 @@ final class ExpressionEvaluator {
         }
         int value;
         if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-            value = Double.compare(leftNumber.doubleValue(), rightNumber.doubleValue());
+            value = compareNumbers(leftNumber, rightNumber);
         } else if (left instanceof Comparable<?> comparable && left.getClass().isInstance(right)) {
             @SuppressWarnings("unchecked")
             Comparable<Object> cast = (Comparable<Object>) comparable;
@@ -63,14 +103,23 @@ final class ExpressionEvaluator {
         };
     }
 
-    private static Object additive(Object left, Object right) {
-        if (left instanceof String || right instanceof String) {
-            return String.valueOf(left) + String.valueOf(right);
+    private static Object additive(Object left, Object right, boolean subtract) {
+        if (!(left instanceof Number a) || !(right instanceof Number b)) {
+            if (subtract) throw new IllegalArgumentException("Subtraction requires numeric operands");
+            return String.valueOf(left) + right;
         }
-        if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-            return leftNumber.doubleValue() + rightNumber.doubleValue();
+        if (smallInteger(a) && smallInteger(b)) {
+            try {
+                return subtract ? Math.subtractExact(a.longValue(), b.longValue())
+                        : Math.addExact(a.longValue(), b.longValue());
+            } catch (ArithmeticException overflow) {
+                // Both operands are integral; continue with the exact BigInteger operation.
+            }
         }
-        return String.valueOf(left) + right;
+        if ((a instanceof BigInteger || smallInteger(a)) && (b instanceof BigInteger || smallInteger(b))) {
+            return subtract ? integer(a).subtract(integer(b)) : integer(a).add(integer(b));
+        }
+        return subtract ? decimal(a).subtract(decimal(b)) : decimal(a).add(decimal(b));
     }
 
     private static List<Token> tokenize(String expression) {
@@ -82,7 +131,7 @@ final class ExpressionEvaluator {
                 index++;
                 continue;
             }
-            if (current == '(' || current == ')' || current == '+') {
+            if (current == '(' || current == ')' || current == '+' || current == '-') {
                 tokens.add(new Token(String.valueOf(current), String.valueOf(current)));
                 index++;
                 continue;
@@ -125,10 +174,20 @@ final class ExpressionEvaluator {
                 index = end + 1;
                 continue;
             }
-            if (Character.isDigit(current)) {
-                int end = index + 1;
-                while (end < expression.length() && (Character.isDigit(expression.charAt(end)) || expression.charAt(end) == '.')) {
+            if (Character.isDigit(current) || current == '.' && Character.isDigit(peek(expression, index + 1))) {
+                int end = index;
+                while (Character.isDigit(peek(expression, end))) end++;
+                if (peek(expression, end) == '.') {
                     end++;
+                    while (Character.isDigit(peek(expression, end))) end++;
+                }
+                if (peek(expression, end) == 'e' || peek(expression, end) == 'E') {
+                    end++;
+                    if (peek(expression, end) == '+' || peek(expression, end) == '-') end++;
+                    if (!Character.isDigit(peek(expression, end))) {
+                        throw new IllegalArgumentException("Missing exponent digits in expression: " + expression);
+                    }
+                    while (Character.isDigit(peek(expression, end))) end++;
                 }
                 tokens.add(new Token("number", expression.substring(index, end)));
                 index = end;
@@ -137,7 +196,7 @@ final class ExpressionEvaluator {
             int end = index + 1;
             while (end < expression.length()) {
                 char ch = expression.charAt(end);
-                if (Character.isWhitespace(ch) || ch == '(' || ch == ')' || ch == '+' || ch == '!' || ch == '=' || ch == '>' || ch == '<' || ch == '\'' || ch == '"') {
+                if (Character.isWhitespace(ch) || "()+-!=><'\"".indexOf(ch) >= 0) {
                     break;
                 }
                 end++;
@@ -218,9 +277,10 @@ final class ExpressionEvaluator {
 
         private CompiledExpression parseAdditive() {
             CompiledExpression left = parseUnary();
-            while (match("+")) {
+            while (peekType("+") || peekType("-")) {
+                boolean subtract = advance().type.equals("-");
                 CompiledExpression right = parseUnary();
-                left = new AdditiveExpr(left, right);
+                left = new AdditiveExpr(left, right, subtract);
             }
             return left;
         }
@@ -228,6 +288,12 @@ final class ExpressionEvaluator {
         private CompiledExpression parseUnary() {
             if (match("!") || match("not")) {
                 return new NotExpr(parseUnary());
+            }
+            if (peekType("-") || peekType("+")) {
+                String sign = advance().type;
+                // Parse the sign with the literal so Long.MIN_VALUE stays a Long.
+                if (peekType("number")) return new LiteralExpr(literalNumber(sign + advance().value));
+                return new SignedExpr(parseUnary(), sign.equals("-"));
             }
             return parsePrimary();
         }
@@ -241,9 +307,7 @@ final class ExpressionEvaluator {
             Token token = advance();
             return switch (token.type) {
                 case "string" -> new LiteralExpr(token.value);
-                case "number" -> new LiteralExpr(token.value.contains(".")
-                        ? Double.parseDouble(token.value)
-                        : Long.parseLong(token.value));
+                case "number" -> new LiteralExpr(literalNumber(token.value));
                 case "literal" -> switch (token.value) {
                     case "null" -> new LiteralExpr(null);
                     case "true" -> new LiteralExpr(Boolean.TRUE);
@@ -265,18 +329,18 @@ final class ExpressionEvaluator {
             };
         }
 
-        private boolean match(String typeOrValue) {
-            if (peekType(typeOrValue) || typeOrValue.equals(peek().value)) {
+        private boolean match(String type) {
+            if (peekType(type)) {
                 index++;
                 return true;
             }
             return false;
         }
 
-        private Token expect(String typeOrValue) {
+        private Token expect(String type) {
             Token token = advance();
-            if (!typeOrValue.equals(token.type) && !typeOrValue.equals(token.value)) {
-                throw new IllegalArgumentException("Expected " + typeOrValue + " but found " + token.value);
+            if (!type.equals(token.type)) {
+                throw new IllegalArgumentException("Expected " + type + " but found " + token.value);
             }
             return token;
         }
@@ -358,10 +422,20 @@ final class ExpressionEvaluator {
         }
     }
 
-    private record AdditiveExpr(CompiledExpression left, CompiledExpression right) implements CompiledExpression {
+    private record SignedExpr(CompiledExpression operand, boolean negative) implements CompiledExpression {
         @Override
         public Object evaluate(DynamicSqlContext context) {
-            return additive(left.evaluate(context), right.evaluate(context));
+            if (!(operand.evaluate(context) instanceof Number value)) {
+                throw new IllegalArgumentException("Unary sign requires a number");
+            }
+            return negative ? additive(0L, value, true) : value;
+        }
+    }
+
+    private record AdditiveExpr(CompiledExpression left, CompiledExpression right, boolean subtract) implements CompiledExpression {
+        @Override
+        public Object evaluate(DynamicSqlContext context) {
+            return additive(left.evaluate(context), right.evaluate(context), subtract);
         }
     }
 }

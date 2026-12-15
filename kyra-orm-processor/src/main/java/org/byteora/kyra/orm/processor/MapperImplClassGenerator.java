@@ -11,6 +11,7 @@ import org.byteora.kyra.orm.dynamic.TrimSqlNode;
 import org.byteora.kyra.orm.dynamic.WhenSqlNode;
 import org.byteora.kyra.orm.xml.SqlCommandType;
 import org.byteora.kyra.orm.xml.SqlNodeDefinition;
+import org.byteora.kyra.orm.xml.SqlTemplateParser;
 import org.byteora.kyra.processor.AsmUtils;
 import org.objectweb.asm.AnnotationVisitor;
 import org.objectweb.asm.ClassWriter;
@@ -582,7 +583,7 @@ final class MapperImplClassGenerator {
 
     private void emitDynamicSqlNode(MethodVisitor mv, DynamicSqlNode node, boolean trimLeading, boolean trimTrailing) {
         if (node instanceof TextSqlNode textSqlNode) {
-            mv.visitLdcInsn(normalizeSqlText(textSqlNode.getText(), trimLeading, trimTrailing));
+            mv.visitLdcInsn(SqlTemplateParser.compactFragment(textSqlNode.getText(), trimLeading, trimTrailing));
             mv.visitMethodInsn(Opcodes.INVOKESTATIC, SQL_NODES, "text", "(Ljava/lang/String;)Lorg/byteora/kyra/orm/dynamic/DynamicSqlNode;", false);
             return;
         }
@@ -670,84 +671,6 @@ final class MapperImplClassGenerator {
         } else {
             mv.visitLdcInsn(value);
         }
-    }
-
-    /**
-     * Shrinks the SQL string constants embedded in the generated mapper:
-     * <ul>
-     *     <li>collapses every run of whitespace (newlines and indentation from the XML source) into
-     *     a single space;</li>
-     *     <li>strips {@code --} line comments and {@code /* *}{@code /} block comments, while keeping
-     *     MySQL conditional comments ({@code /*!}) and optimizer hints ({@code /*+});</li>
-     *     <li>optionally trims the leading/trailing space when the fragment is at the very start/end
-     *     of the statement.</li>
-     * </ul>
-     * A single space is preserved for each collapsed run (except the trimmed outer ends) so token
-     * boundaries and the gaps between adjacent dynamic SQL fragments stay intact. Content inside
-     * single-quoted string literals (including {@code ''} escapes) is left untouched, and {@code #{}}
-     * placeholders are unaffected.
-     */
-    static String normalizeSqlText(String text, boolean trimLeading, boolean trimTrailing) {
-        if (text == null || text.isEmpty()) {
-            return text;
-        }
-        int length = text.length();
-        StringBuilder result = new StringBuilder(length);
-        boolean inQuote = false;
-        boolean pendingSpace = false;
-        boolean started = false;
-        for (int i = 0; i < length; i++) {
-            char ch = text.charAt(i);
-            if (inQuote) {
-                result.append(ch);
-                if (ch == '\'') {
-                    inQuote = false;
-                }
-                continue;
-            }
-            if (ch == '-' && i + 1 < length && text.charAt(i + 1) == '-') {
-                i += 2;
-                while (i < length && text.charAt(i) != '\n' && text.charAt(i) != '\r') {
-                    i++;
-                }
-                i--;
-                pendingSpace = true;
-                continue;
-            }
-            if (ch == '/' && i + 1 < length && text.charAt(i + 1) == '*'
-                    && !(i + 2 < length && (text.charAt(i + 2) == '!' || text.charAt(i + 2) == '+'))) {
-                int end = text.indexOf("*/", i + 2);
-                if (end < 0) {
-                    if (pendingSpace && (started || !trimLeading)) {
-                        result.append(' ');
-                    }
-                    result.append(text, i, length);
-                    return result.toString();
-                }
-                i = end + 1;
-                pendingSpace = true;
-                continue;
-            }
-            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f') {
-                pendingSpace = true;
-                continue;
-            }
-            if (pendingSpace) {
-                if (started || !trimLeading) {
-                    result.append(' ');
-                }
-                pendingSpace = false;
-            }
-            result.append(ch);
-            started = true;
-            if (ch == '\'') {
-                inQuote = true;
-            }
-        }
-        if (pendingSpace && !trimTrailing) {
-            result.append(' ');
-        }
-        return result.toString();
     }
 
     private String methodDescriptor(String returnType, List<String> parameterTypes) {

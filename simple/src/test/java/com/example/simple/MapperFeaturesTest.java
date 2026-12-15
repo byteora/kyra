@@ -15,10 +15,13 @@ import com.example.simple.support.CapturingSqlExecutor;
 import com.example.simple.support.GeneratedTypeNames;
 import com.example.simple.support.NoopSqlExecutor;
 import org.byteora.kyra.core.TypeRef;
+import org.byteora.kyra.excel.Cell;
+import org.byteora.kyra.excel.KyraExcel;
 import org.byteora.kyra.orm.runtime.AbstractMapper;
 import org.byteora.kyra.core.runtime.AnnotationMeta;
 import org.byteora.kyra.orm.query.DSLContext;
 import org.byteora.kyra.orm.query.Table;
+import org.byteora.kyra.orm.query.Tables;
 import org.byteora.kyra.orm.query.Expressions;
 import org.byteora.kyra.orm.runtime.DbType;
 import org.byteora.kyra.orm.runtime.SqlExecutionContext;
@@ -27,7 +30,9 @@ import org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
@@ -40,6 +45,31 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class MapperFeaturesTest {
+    @Test
+    void streamGenericProjectionIntoExcel(@TempDir Path directory) throws Exception {
+        JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:stream-report;DATABASE_TO_LOWER=TRUE;NON_KEYWORDS=KEY,VALUE");
+        try (Connection keepAlive = dataSource.getConnection()) {
+            initializeUsers(dataSource);
+            var dsl = new DSLContext(new DefaultSqlExecutor(dataSource));
+            var users = Tables.get(User.class);
+            Path report = directory.resolve("users.xlsx");
+            try (var book = KyraExcel.stream(report)) {
+                var sheet = book.sheet("Users");
+                dsl.query(new TypeRef<Pair<String, Long>>() {})
+                        .select(users.columnRef("name").as("key"), users.columnRef("id").as("value"))
+                        .from(users)
+                        .orderBy(order -> order.asc(users.columnRef("id")))
+                        .fetchSize(2)
+                        .forEach(pair -> sheet.row(Cell.text(pair.key()), Cell.number(pair.value())));
+            }
+            var rows = KyraExcel.open(report).sheet("Users");
+            assertEquals("alice", rows.cell("A1").value());
+            assertEquals("bob", rows.cell("A3").value());
+            assertEquals(3L, ((Number) rows.cell("B3").value()).longValue());
+        }
+    }
+
     @Nested
     class GenericCapabilities {
         @Test

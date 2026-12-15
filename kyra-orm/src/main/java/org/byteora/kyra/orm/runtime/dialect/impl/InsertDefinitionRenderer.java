@@ -9,7 +9,7 @@ public final class InsertDefinitionRenderer implements InsertRenderer {
     @Override
     public SqlRequest render(InsertModel insertModel, RenderContext context) {
         StringBuilder sql = context.sql();
-        sql.append("insert into ").append(insertModel.table().tableReference(context.dialect().dbType())).append(" (");
+        sql.append("insert into ").append(context.tableReference(insertModel.table())).append(" (");
         for (int i = 0; i < insertModel.columns().size(); i++) {
             if (i > 0) {
                 sql.append(", ");

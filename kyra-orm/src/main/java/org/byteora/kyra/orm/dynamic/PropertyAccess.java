@@ -6,7 +6,6 @@ import org.byteora.kyra.orm.runtime.SqlExecutorException;
 
 import java.lang.reflect.Array;
 import java.util.Collection;
-import java.util.Objects;
 import java.util.Map;
 
 public final class PropertyAccess {
@@ -17,7 +16,13 @@ public final class PropertyAccess {
         if (expression == null || expression.isBlank()) {
             return null;
         }
-        String[] parts = DynamicSqlContext.splitPath(expression);
+        if (expression.indexOf('.') < 0 && bindings.containsKey(expression)) {
+            return bindings.get(expression);
+        }
+        return resolveParts(bindings, DynamicSqlContext.splitPath(expression));
+    }
+
+    static Object resolveParts(Map<String, Object> bindings, String[] parts) {
         String root = parts[0];
         if (bindings.containsKey(root)) {
             return resolvePath(bindings.get(root), parts, 1);
@@ -32,7 +37,7 @@ public final class PropertyAccess {
         if (parameter == null) {
             return null;
         }
-        if (parameter instanceof Map<?, ?> map) {
+        if (parameter instanceof Map<?, ?> map && map.containsKey(parts[0])) {
             Object value = map.get(parts[0]);
             return resolvePath(value, parts, 1);
         }
@@ -42,7 +47,7 @@ public final class PropertyAccess {
         return resolvePath(parameter, parts, 0);
     }
 
-    private static Object resolvePath(Object current, String[] parts, int startIndex) {
+    static Object resolvePath(Object current, String[] parts, int startIndex) {
         Object value = current;
         for (int i = startIndex; i < parts.length; i++) {
             value = getProperty(value, parts[i]);
@@ -59,7 +64,7 @@ public final class PropertyAccess {
             return null;
         }
         if (property.endsWith("()")) {
-            return invoke(target, property.substring(0, property.length() - 2), null);
+            return invokeZeroArg(target, property.substring(0, property.length() - 2));
         }
         if (target instanceof Map<?, ?> map) {
             return map.get(property);
@@ -76,10 +81,10 @@ public final class PropertyAccess {
         if (target == null) {
             return null;
         }
-        if (argument == null) {
-            return invokeZeroArg(target, methodName);
-        }
-        return invokeSingleArg(target, methodName, argument);
+        return switch (methodName) {
+            case "contains" -> contains(target, argument);
+            default -> throw new SqlExecutorException("Unsupported single-arg method '" + methodName + "(...)' on type " + target.getClass().getName());
+        };
     }
 
     private static Object invokeZeroArg(Object target, String methodName) {
@@ -90,13 +95,6 @@ public final class PropertyAccess {
             case "ordinal" -> ordinalOf(target);
             case "name" -> nameOf(target);
             default -> throw new SqlExecutorException("Unsupported zero-arg method '" + methodName + "()' on type " + target.getClass().getName());
-        };
-    }
-
-    private static Object invokeSingleArg(Object target, String methodName, Object argument) {
-        return switch (methodName) {
-            case "contains" -> contains(target, argument);
-            default -> throw new SqlExecutorException("Unsupported single-arg method '" + methodName + "(...)' on type " + target.getClass().getName());
         };
     }
 
@@ -135,13 +133,16 @@ public final class PropertyAccess {
     private static boolean contains(Object target, Object argument) {
         if (target instanceof Collection<?> collection) {
             for (Object item : collection) {
-                if (matches(item, argument)) {
+                if (ExpressionEvaluator.equalsValue(item, argument)) {
                     return true;
                 }
             }
             return false;
         }
         if (target instanceof Map<?, ?> map) {
+            if (argument instanceof Number || argument == null) {
+                return contains(map.keySet(), argument);
+            }
             return map.containsKey(argument);
         }
         if (target instanceof CharSequence sequence) {
@@ -150,20 +151,13 @@ public final class PropertyAccess {
         if (target.getClass().isArray()) {
             int length = Array.getLength(target);
             for (int i = 0; i < length; i++) {
-                if (Objects.equals(Array.get(target, i), argument)) {
+                if (ExpressionEvaluator.equalsValue(Array.get(target, i), argument)) {
                     return true;
                 }
             }
             return false;
         }
         throw new SqlExecutorException("Unsupported contains(...) on type " + target.getClass().getName());
-    }
-
-    private static boolean matches(Object left, Object right) {
-        if (left instanceof Number leftNumber && right instanceof Number rightNumber) {
-            return Double.compare(leftNumber.doubleValue(), rightNumber.doubleValue()) == 0;
-        }
-        return Objects.equals(left, right);
     }
 
     private static int ordinalOf(Object target) {

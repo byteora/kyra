@@ -3,6 +3,7 @@ package org.byteora.kyra.orm.runtime.jdbc;
 import org.byteora.kyra.core.annotation.Alias;
 import org.byteora.kyra.core.annotation.Reflect;
 import org.byteora.kyra.core.runtime.GeneratedReflectors;
+import org.byteora.kyra.orm.runtime.SqlExecutorException;
 import org.byteora.kyra.orm.runtime.TypeConverter;
 import org.junit.jupiter.api.Test;
 
@@ -11,6 +12,8 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class GeneratedRowMapperRecordTest {
     @Test
@@ -42,6 +45,52 @@ public class GeneratedRowMapperRecordTest {
 
         assertEquals("42", user.getUserId());
         assertEquals("ada", user.getFirstName());
+    }
+
+    @Test
+    void acronymFieldsMatchASingleSnakeSegment() throws Exception {
+        GeneratedRowMapper<AcronymUser> rowMapper = new GeneratedRowMapper<>(AcronymUser.class,
+                GeneratedReflectors.load(AcronymUser.class), new TypeConverter());
+
+        AcronymUser user = rowMapper.mapRow(resultSet(
+                new String[]{"user_id", "http_status", "url_value"},
+                new Object[]{"42", "200", "https://example.test"}));
+
+        assertEquals("42", user.getUserID());
+        assertEquals("200", user.getHTTPStatus());
+        assertEquals("https://example.test", user.getURLValue());
+    }
+
+    @Test
+    void aliasCannotClaimAnotherFieldsColumn() {
+        SqlExecutorException failure = assertThrows(SqlExecutorException.class, () -> new GeneratedRowMapper<>(
+                AliasClash.class, GeneratedReflectors.load(AliasClash.class), new TypeConverter()));
+        assertTrue(failure.getMessage().contains("id"), failure::getMessage);
+
+        failure = assertThrows(SqlExecutorException.class, () -> new GeneratedRowMapper<>(
+                SnakeAliasClash.class, GeneratedReflectors.load(SnakeAliasClash.class), new TypeConverter()));
+        assertTrue(failure.getMessage().contains("user_id"), failure::getMessage);
+
+        failure = assertThrows(SqlExecutorException.class, () -> new GeneratedRowMapper<>(
+                CaseAliasClash.class, GeneratedReflectors.load(CaseAliasClash.class), new TypeConverter()));
+        assertTrue(failure.getMessage().contains("id"), failure::getMessage);
+    }
+
+    @Test
+    void oneFieldCannotBeFilledByTwoColumns() {
+        GeneratedRowMapper<PlainUser> plain = new GeneratedRowMapper<>(
+                PlainUser.class, GeneratedReflectors.load(PlainUser.class), new TypeConverter());
+        SqlExecutorException failure = assertThrows(SqlExecutorException.class, () -> plain.mapRow(
+                resultSet(new String[]{"user_id", "userId"}, new Object[]{"42", "99"})));
+        assertTrue(failure.getMessage().contains("user_id"), failure::getMessage);
+        assertTrue(failure.getMessage().contains("userId"), failure::getMessage);
+
+        GeneratedRowMapper<HybridUser> hybrid = new GeneratedRowMapper<>(
+                HybridUser.class, GeneratedReflectors.load(HybridUser.class), new TypeConverter());
+        failure = assertThrows(SqlExecutorException.class, () -> hybrid.mapRow(
+                resultSet(new String[]{"displayName", "display_name"}, new Object[]{"neo", "other"})));
+        assertTrue(failure.getMessage().contains("displayName"), failure::getMessage);
+        assertTrue(failure.getMessage().contains("display_name"), failure::getMessage);
     }
 
     @Test
@@ -174,6 +223,106 @@ public class GeneratedRowMapperRecordTest {
 
         public void setFirstName(String firstName) {
             this.firstName = firstName;
+        }
+    }
+
+    @Reflect
+    public static final class AcronymUser {
+        private String userID;
+        private String HTTPStatus;
+        private String URLValue;
+
+        public String getUserID() {
+            return userID;
+        }
+
+        public void setUserID(String userID) {
+            this.userID = userID;
+        }
+
+        public String getHTTPStatus() {
+            return HTTPStatus;
+        }
+
+        public void setHTTPStatus(String HTTPStatus) {
+            this.HTTPStatus = HTTPStatus;
+        }
+
+        public String getURLValue() {
+            return URLValue;
+        }
+
+        public void setURLValue(String URLValue) {
+            this.URLValue = URLValue;
+        }
+    }
+
+    @Reflect
+    public static final class AliasClash {
+        private String id;
+        @Alias("id")
+        private String code;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(String id) {
+            this.id = id;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(String code) {
+            this.code = code;
+        }
+    }
+
+    @Reflect
+    public static final class SnakeAliasClash {
+        private String userId;
+        @Alias("user_id")
+        private String externalId;
+
+        public String getUserId() {
+            return userId;
+        }
+
+        public void setUserId(String userId) {
+            this.userId = userId;
+        }
+
+        public String getExternalId() {
+            return externalId;
+        }
+
+        public void setExternalId(String externalId) {
+            this.externalId = externalId;
+        }
+    }
+
+    @Reflect
+    public static final class CaseAliasClash {
+        private String id;
+        @Alias("ID")
+        private String code;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(String id) {
+            this.id = id;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(String code) {
+            this.code = code;
         }
     }
 }

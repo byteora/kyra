@@ -11,15 +11,12 @@ import java.util.EnumMap;
 import java.util.Map;
 
 public final class DefaultSqlDialectRegistry implements SqlDialectRegistry {
-    private final Map<DbType, SqlDialect> dialects;
-
-    public DefaultSqlDialectRegistry() {
-        this.dialects = createDialects();
-    }
+    // Built-in dialects are immutable; all per-request state lives in RenderContext.
+    private static final Map<DbType, SqlDialect> DIALECTS = createDialects();
 
     @Override
     public SqlDialect require(DbType dbType) {
-        SqlDialect dialect = dialects.get(dbType);
+        SqlDialect dialect = DIALECTS.get(dbType);
         if (dialect == null) {
             throw new SqlExecutorException("No SqlDialect registered for DbType: " + dbType);
         }
@@ -28,10 +25,10 @@ public final class DefaultSqlDialectRegistry implements SqlDialectRegistry {
 
     @Override
     public Collection<SqlDialect> all() {
-        return dialects.values();
+        return DIALECTS.values();
     }
 
-    private Map<DbType, SqlDialect> createDialects() {
+    private static Map<DbType, SqlDialect> createDialects() {
         EnumMap<DbType, SqlDialect> values = new EnumMap<>(DbType.class);
         values.put(DbType.MYSQL, StandardLimitDialect.mysql());
         values.put(DbType.MARIADB, StandardLimitDialect.mariaDb());
