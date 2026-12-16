@@ -24,7 +24,7 @@ final class XlsxReader {
     }
 
     @FunctionalInterface
-    private interface Parts {
+    interface Parts {
         InputStream open(String path) throws IOException;
 
         default Element xml(String path) throws IOException {
@@ -123,7 +123,7 @@ final class XlsxReader {
         return workbook;
     }
 
-    private static List<String> parseSharedStrings(Element root) {
+    static List<String> parseSharedStrings(Element root) {
         List<String> values = new ArrayList<>();
         if (root == null) {
             return values;
@@ -134,9 +134,9 @@ final class XlsxReader {
         return values;
     }
 
-    private record Relationships(Map<String, String> targets, String strings, String styles) {}
+    record Relationships(Map<String, String> targets, String strings, String styles) {}
 
-    private static Relationships parseRelationships(Element root) throws IOException {
+    static Relationships parseRelationships(Element root) throws IOException {
         Map<String, String> targets = new HashMap<>();
         // Minimal workbooks sometimes omit the relationships for these conventional paths.
         String strings = "xl/sharedStrings.xml";
@@ -205,10 +205,7 @@ final class XlsxReader {
         for (Element row : XmlSupport.children(sheetData, "row")) {
             var cells = XmlSupport.children(row, "c");
             rowNumber = resolveRow(sheet.name(), row, cells, rowNumber + 1);
-            if (seenRows.get(rowNumber)) {
-                throw new IOException("Duplicate row " + rowNumber + " in sheet " + sheet.name());
-            }
-            seenRows.set(rowNumber);
+            checkRow(sheet.name(), rowNumber, seenRows);
             seenColumns.clear();
             if (hidden(row)) sheet.loadHiddenRow(rowNumber);
             double height = parseDouble(XmlSupport.attr(row, "ht"), 0);
@@ -225,10 +222,7 @@ final class XlsxReader {
                     throw new IOException("Invalid cell '" + reference + "' in sheet " + sheet.name() + " row " + rowNumber, ex);
                 }
                 column = ref.column();
-                if (ref.row() != rowNumber || seenColumns.get(column)) {
-                    throw new IOException("Conflicting cell " + ref.reference() + " in sheet " + sheet.name() + " row " + rowNumber);
-                }
-                seenColumns.set(column);
+                checkCell(sheet.name(), rowNumber, ref, seenColumns);
                 int sourceStyle = parseInt(XmlSupport.attr(element, "s"), 0);
                 int style = styleMap.getOrDefault(sourceStyle, 0);
                 if (hasMerges && sourceStyle == 0 && style == 0 && isEmptyPlaceholder(element)) {
@@ -247,7 +241,7 @@ final class XlsxReader {
                 cell.styleIndex(style);
                 Element formula = XmlSupport.child(element, "f");
                 String type = XmlSupport.attr(element, "t");
-                Object value = readCellValue(element, type, sharedStrings, numberMode, cell);
+                Object value = readCellValue(element, type, sharedStrings, numberMode, ref);
                 if (formula == null) {
                     cell.load(null, value);
                 } else {
@@ -263,6 +257,19 @@ final class XlsxReader {
             if (column == 0) sheet.markRow(rowNumber);
         }
         sharedFormulas.finish();
+    }
+
+    static void checkRow(String sheet, int row, BitSet seen) throws IOException {
+        if (row < 1 || row > CellRef.MAX_ROW) throw new IOException("Invalid row coordinate in sheet " + sheet + ": " + row);
+        if (seen.get(row)) throw new IOException("Duplicate row " + row + " in sheet " + sheet);
+        seen.set(row);
+    }
+
+    static void checkCell(String sheet, int row, CellRef ref, BitSet seen) throws IOException {
+        if (ref.row() != row || seen.get(ref.column())) {
+            throw new IOException("Conflicting cell " + ref.reference() + " in sheet " + sheet + " row " + row);
+        }
+        seen.set(ref.column());
     }
 
     private static int resolveRow(String sheet, Element row, Iterable<Element> cells, int fallback) throws IOException {
@@ -291,14 +298,17 @@ final class XlsxReader {
     }
 
     private static Object readCellValue(
-            Element cellElement, String type, List<String> sharedStrings, NumberReadMode numberMode, ExcelCell cell
+            Element cellElement, String type, List<String> sharedStrings, NumberReadMode numberMode, CellRef cell
     ) throws IOException {
         if ("inlineStr".equals(type)) {
             Element inlineString = XmlSupport.child(cellElement, "is");
             return inlineString == null ? null : XmlSupport.cellText(inlineString);
         }
-        Element valueElement = XmlSupport.child(cellElement, "v");
-        String raw = XmlSupport.text(valueElement);
+        return decodeValue(type, XmlSupport.text(XmlSupport.child(cellElement, "v")), sharedStrings, numberMode, cell);
+    }
+
+    static Object decodeValue(String type, String raw, List<String> sharedStrings,
+                              NumberReadMode numberMode, CellRef cell) throws IOException {
         if (raw == null) return null;
         if ("str".equals(type)) return XmlSupport.decodeCellText(raw);
         raw = raw.strip();

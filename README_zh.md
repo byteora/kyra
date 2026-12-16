@@ -21,6 +21,7 @@
 
 | 模块 | 构件 | 说明 |
 | --- | --- | --- |
+| 版本管理 | `kyra-bom` | 统一运行时、处理器和框架集成版本，不引入运行时依赖 |
 | 核心运行时 | `kyra-core` | `@Reflect`、`Reflector`、`ReflectorRegistry`、共享运行时 |
 | ORM | `kyra-orm` | SQL 执行、`DSLContext`、`BaseMapper`、Wrapper DSL、方言 SPI |
 | JSON | `kyra-json` | 无反射 JSON databind |
@@ -63,10 +64,16 @@
 
 ### 1. 依赖
 
+从 1.3.0 起可用 BOM 统一版本。Gradle 的注解处理器使用独立的依赖配置，因此需要分别导入。
+后续示例里的 `$latest` 指相同的 Kyra 版本；也可直接使用带版本的依赖坐标。
+
 ```kotlin
+val latest = "1.3.0"
 dependencies {
-    implementation("org.byteora:kyra-orm:$latest")
-    annotationProcessor("org.byteora:kyra-orm-processor:$latest")
+    implementation(platform("org.byteora:kyra-bom:$latest"))
+    annotationProcessor(platform("org.byteora:kyra-bom:$latest"))
+    implementation("org.byteora:kyra-orm")
+    annotationProcessor("org.byteora:kyra-orm-processor")
 }
 ```
 
@@ -77,8 +84,14 @@ dependencies {
     implementation(project(":kyra-orm"))
     annotationProcessor(project(":kyra-orm-processor"))
 }
+```
 
+无论使用项目依赖还是发布的构件，使用 XML 时都要将文件声明为编译输入。只修改 XML 时也会重新生成 Mapper：
+
+```kotlin
 tasks.withType<JavaCompile>().configureEach {
+    inputs.files(fileTree("src/main/resources/mapper") { include("**/*.xml") })
+        .withPropertyName("kyraMapperXml").withPathSensitivity(PathSensitivity.RELATIVE)
     options.compilerArgs.add("-Akyra.mapper=${project.projectDir}/src/main/resources/mapper")
     options.compilerArgs.add("-Akyra.module=${project.name}")
 }
@@ -167,8 +180,8 @@ Object value = reflector.get(user, "name");
 
 ```kotlin
 dependencies {
-    implementation("org.byteora:kyra-json:2.0.0")
-    annotationProcessor("org.byteora:kyra-processor:2.0.0")
+    implementation("org.byteora:kyra-json:$latest")
+    annotationProcessor("org.byteora:kyra-processor:$latest")
 }
 ```
 
@@ -284,12 +297,27 @@ dataSource.setURL("jdbc:h2:mem:test;MODE=MySQL;DB_CLOSE_DELAY=-1");
 dataSource.setUser("sa");
 dataSource.setPassword("");
 
-SqlExecutor sqlExecutor = new DefaultSqlExecutor(dataSource);
+var config = SqlConfiguration.defaults().withWriteBatchSize(512);
+var sqlExecutor = new DefaultSqlExecutor(dataSource, config);
 DSLContext dsl = new DSLContext(sqlExecutor);
-UserMapper userMapper = new UserMapperImpl(sqlExecutor);
+var registry = MapperRegistry.load();
+UserMapper userMapper = registry.create(UserMapper.class, sqlExecutor);
 
 User user = userMapper.selectById(1L);
 ```
+
+`org.byteora.kyra.orm.mapper.MapperRegistry` 从各模块生成的 `MapperFactory` 服务加载索引。
+建议每个应用复用一个注册表，按需传入执行器创建 Mapper。`factory(UserMapper.class).table()` 在注册了
+对应实体表时返回该表，纯 XML Mapper 可以没有实体。直接 `new UserMapperImpl(sqlExecutor)` 仍受支持。
+打包合并 JAR 时请合并 `META-INF/services` 文件。升级处理器后先执行一次干净构建。
+
+Spring Boot 使用生成的工厂，Quarkus 构建时读取 `MapperBinding`。`@KyraScan` 仍限制注册范围。
+未命中索引的包沿用旧的 `Impl` 发现方式；同一包混用新旧构件时请统一重新编译，Spring Boot
+也可临时设置 `kyra.mapper.legacy-scan=true`。
+
+`SqlConfiguration` 是不可变配置快照，策略对象按引用共享。旧的执行器 setter 仍可使用。
+查询构造器可变，不要跨线程共享；执行时快照化内置条件、集合与排序，不会深拷贝自定义 SQL 节点和绑定对象。
+拦截器可通过 `SqlRequest.argCount()` / `arg(i)` 读取参数，改写请用 `withArgs(...)`。
 
 ### SQL Debug 日志
 
@@ -302,7 +330,7 @@ Spring Boot 示例：
 ```yaml
 logging:
   level:
-    org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor: DEBUG
+    org.byteora.kyra.orm.runtime.jdbc.JdbcSqlLog: DEBUG
 ```
 
 ## 查询 API
@@ -326,7 +354,8 @@ User user = userMapper.one(UserTable.TABLE.id.eq(1L));
 ```
 
 `BaseMapper` 还提供 `count`、`exists`、`page`、`insert`、`updateById`、`update`
-与删除操作。没有条件的 `delete` 和 `update` 会在执行前拒绝；确认要处理每一行时使用
+与删除操作。`delete` 和 `update` 默认拒绝无条件或内置 DSL 可判定为恒真的条件（如空 `notIn`）。
+该检查不解析自定义 SQL 或拦截器改写后的 SQL。确认要处理每一行时使用
 `deleteAll()` 或 `updateAll(...)`。`DefaultSqlExecutor.setAllowsUnqualifiedWrites(true)` 可恢复旧行为。
 
 `dsl.update(table, ...)` 和 `dsl.delete(table, ...)` 使用传入的表及别名。集合版
@@ -370,7 +399,8 @@ boolean anyAdults = dsl.from(UserTable.TABLE)
 要检查有无匹配的实体，请使用 `dsl.from(table).where(...).exists()`。
 `page()` 不能与 `limit()` 混用。XML 或拦截器生成的 SQL 已有外层分页时，默认分页器会在查询前报错。
 只需要当前页、不需要总数时使用 `slice(current, size)`，返回的 `total` 为 `null`。
-`seek(lastId, size)` 按主键向后取下一批，不执行计数查询。
+`seek(lastId, size)` 按主键向后取下一批，不计数、不修改原查询；传 `null` 从头开始。
+仅用于每个主键对应一行的单表查询，连接或分组请使用 `slice`。
 超过 1000 个值的 `IN` / `NOT IN` 会拆成由 `OR` 或 `AND` 连接的多段条件。
 内置方言支持 64 位分页偏移量。自定义分页渲染器请直接绑定 `PageClause.offsetValue()`；
 自定义 `SqlGenerator` 如使用独立方言注册表，应通过 `dialect(DbType)` 返回同一方言，供分页和计数使用。
@@ -671,7 +701,8 @@ String formula = sheet.cell("E2").formula().orElse(null);
 本地文件建议用 `KyraExcel.open(path)`，直接从所需 ZIP 条目的解压流解析 XML，不额外缓存整张工作表的字节，也不加载内嵌图片。
 `KyraExcel.read(inputStream)` 可读取任意输入流，此时会先缓存解压后的条目。两种方式仍在内存中构建 XML 树和工作簿，不是逐行流式读取。
 逐行读取使用 `KyraExcel.readRows(path)` 或 `readRows(inputStream)`：回调可提前返回，文件按 ZIP 条目直接解析，
-输入流只把所选工作表落成临时文件，不保留图片和其他未用条目。
+输入流会暂存 XML，解析关系后只保留工作表临时文件，不保留图片。共享字符串表驻留内存。
+请用 try-with-resources 关闭读取器以释放文件。
 
 导入时按 XML 命名空间识别工作表关系，并根据关系定位共享字符串和样式。
 缺失工作表数据、无效共享字符串索引或非法布尔值会报错。保存时沿用原工作簿的

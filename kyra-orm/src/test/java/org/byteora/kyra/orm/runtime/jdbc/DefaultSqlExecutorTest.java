@@ -7,6 +7,7 @@ import org.byteora.kyra.orm.query.Functions;
 import org.byteora.kyra.orm.query.Table;
 import org.byteora.kyra.orm.runtime.CustomTypeConverter;
 import org.byteora.kyra.orm.runtime.DbType;
+import org.byteora.kyra.orm.runtime.SqlConfiguration;
 import org.byteora.kyra.orm.runtime.SqlExecutionContext;
 import org.byteora.kyra.orm.runtime.SqlExecutorException;
 import org.byteora.kyra.orm.runtime.SqlRequest;
@@ -71,6 +72,34 @@ class DefaultSqlExecutorTest {
         int active = pool.getActiveConnections();
         pool.dispose();
         assertEquals(0, active);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void configurationAndInterceptorSnapshotsAreIsolated() {
+        var config = SqlConfiguration.defaults().withDbType(DbType.H2).withWriteBatchSize(4);
+        var configured = new DefaultSqlExecutor(pool, config);
+        configured.setWriteBatchSize(8);
+        assertEquals(4, config.writeBatchSize());
+        assertEquals(8, configured.configuration().writeBatchSize());
+        assertThrows(IllegalArgumentException.class, () -> configured.setWriteBatchSize(0));
+        assertEquals(8, configured.writeBatchSize());
+        var calls = new ArrayList<String>();
+        configured.addInterceptor((context, request) -> {
+            calls.add("first");
+            configured.getInterceptors().clear();
+            request.argsView()[0] = 99;
+            return request;
+        }, (context, request) -> {
+            calls.add("second");
+            assertEquals(1, request.argCount());
+            assertEquals(2, request.arg(0));
+            return request;
+        });
+        for (int i = 0; i < 2; i++) {
+            assertEquals(2, configured.selectOne("select id from orders where id=?", new Object[]{2}, Integer.class));
+        }
+        assertEquals(List.of("first", "second"), calls);
     }
 
     @Test
@@ -267,7 +296,7 @@ class DefaultSqlExecutorTest {
 
     @Test
     void debugAndErrorLogsDoNotReconvertOrModifyParameters() {
-        assertTrue(org.slf4j.LoggerFactory.getLogger(DefaultSqlExecutor.class).isDebugEnabled());
+        assertTrue(org.slf4j.LoggerFactory.getLogger(JdbcSqlLog.class).isDebugEnabled());
         record Price(int amount) {}
         var calls = new AtomicInteger();
         executor.getTypeConverter().register(new CustomTypeConverter() {

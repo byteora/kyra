@@ -11,6 +11,16 @@ public record QueryDefinition(
         Condition having,
         WhereDefinition where
 ) {
+    public QueryDefinition {
+        selectExpressions = List.copyOf(selectExpressions);
+        joins = List.copyOf(joins);
+        groupByExpressions = List.copyOf(groupByExpressions);
+    }
+
+    QueryDefinition withWhere(WhereDefinition replacement) {
+        return new QueryDefinition(selectExpressions, selectAll, from, joins, groupByExpressions, having, replacement);
+    }
+
     public boolean hasPaging() {
         return where != null && (where.limit() != null || where.offset() != null);
     }
@@ -20,7 +30,6 @@ public record QueryDefinition(
         if (!hasPaging()) {
             return this;
         }
-        return new QueryDefinition(selectExpressions, selectAll, from, joins, groupByExpressions, having,
-                new WhereDefinition(where.condition(), where.orders(), null, null));
+        return withWhere(new WhereDefinition(where.condition(), where.orders(), null, null));
     }
 }

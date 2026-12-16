@@ -11,6 +11,7 @@ pluginManagement {
 
 rootProject.name = "kyra"
 
+include("kyra-bom")
 include("kyra-core")
 include("kyra-processor-core")
 include("kyra-processor")

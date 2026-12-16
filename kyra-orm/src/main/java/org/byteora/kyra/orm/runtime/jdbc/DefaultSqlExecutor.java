@@ -1,8 +1,7 @@
 package org.byteora.kyra.orm.runtime.jdbc;
 
 import org.byteora.kyra.orm.runtime.DbType;
-import org.byteora.kyra.orm.runtime.DefaultSqlGenerator;
-import org.byteora.kyra.orm.runtime.DefaultSqlPagingSupport;
+import org.byteora.kyra.orm.runtime.SqlConfiguration;
 import org.byteora.kyra.orm.runtime.IdGenerator;
 import org.byteora.kyra.orm.runtime.RowHandler;
 import org.byteora.kyra.orm.runtime.RowMapper;
@@ -15,6 +14,7 @@ import org.byteora.kyra.orm.runtime.SqlExecutor;
 import org.byteora.kyra.orm.runtime.SqlExecutorException;
 import org.byteora.kyra.orm.runtime.TypeConverter;
 import org.byteora.kyra.orm.runtime.internal.OrderedBatch;
+import org.byteora.kyra.orm.runtime.internal.SqlExecutionPipeline;
 
 import javax.sql.DataSource;
 import java.lang.reflect.Type;
@@ -29,71 +29,70 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 public class DefaultSqlExecutor implements SqlExecutor {
     private final DataSource dataSource;
     private final JdbcSession session = new JdbcSession();
-    private TypeConverter typeConverter;
-    private SqlPagingSupport sqlPagingSupport;
-    private SqlGenerator sqlGenerator;
-    private DbType dbType;
-    private IdGenerator idGenerator;
-    private final List<SqlInterceptor> interceptors;
-    private volatile boolean allowsUnqualifiedWrites;
-    private volatile int writeBatchSize = 512;
+    private final SqlExecutionPipeline pipeline = new SqlExecutionPipeline(this);
+    private volatile SqlConfiguration configuration;
+    private volatile DbType inferredDbType;
 
     public DefaultSqlExecutor(DataSource dataSource) {
+        this(dataSource, SqlConfiguration.defaults());
+    }
+
+    public DefaultSqlExecutor(DataSource dataSource, SqlConfiguration configuration) {
         this.dataSource = dataSource;
-        this.typeConverter = new TypeConverter();
-        this.sqlPagingSupport = new DefaultSqlPagingSupport();
-        this.sqlGenerator = new DefaultSqlGenerator();
-        this.interceptors = new ArrayList<>();
+        this.configuration = Objects.requireNonNull(configuration, "configuration");
     }
 
-    public void setSqlPagingSupport(SqlPagingSupport sqlPagingSupport) {
-        this.sqlPagingSupport = sqlPagingSupport;
+    public SqlConfiguration configuration() {
+        return configuration;
     }
 
-    public void setSqlGenerator(SqlGenerator sqlGenerator) {
-        this.sqlGenerator = sqlGenerator;
+    public synchronized void setSqlPagingSupport(SqlPagingSupport sqlPagingSupport) {
+        configuration = configuration.withPagingSupport(sqlPagingSupport);
     }
 
-    public void setDbType(DbType dbType) {
-        this.dbType = dbType;
+    public synchronized void setSqlGenerator(SqlGenerator sqlGenerator) {
+        configuration = configuration.withSqlGenerator(sqlGenerator);
     }
 
-    public void setAllowsUnqualifiedWrites(boolean allowsUnqualifiedWrites) {
-        this.allowsUnqualifiedWrites = allowsUnqualifiedWrites;
+    public synchronized void setDbType(DbType dbType) {
+        inferredDbType = null;
+        configuration = configuration.withDbType(dbType);
+    }
+
+    public synchronized void setAllowsUnqualifiedWrites(boolean allowsUnqualifiedWrites) {
+        configuration = configuration.withAllowsUnqualifiedWrites(allowsUnqualifiedWrites);
     }
 
     @Override
     public boolean allowsUnqualifiedWrites() {
-        return allowsUnqualifiedWrites;
+        return configuration.allowsUnqualifiedWrites();
     }
 
-    public void setWriteBatchSize(int writeBatchSize) {
-        if (writeBatchSize < 1) {
-            throw new IllegalArgumentException("writeBatchSize must be positive");
-        }
-        this.writeBatchSize = writeBatchSize;
+    public synchronized void setWriteBatchSize(int writeBatchSize) {
+        configuration = configuration.withWriteBatchSize(writeBatchSize);
     }
 
     @Override
     public int writeBatchSize() {
-        return writeBatchSize;
+        return configuration.writeBatchSize();
     }
 
     public List<SqlInterceptor> getInterceptors() {
-        return interceptors;
+        return pipeline.interceptors();
     }
 
     public void addInterceptor(SqlInterceptor... interceptors) {
-        this.interceptors.addAll(Arrays.asList(interceptors));
+        pipeline.interceptors().addAll(Arrays.asList(interceptors));
     }
 
     public void addInterceptor(Collection<SqlInterceptor> interceptors) {
-        this.interceptors.addAll(interceptors);
+        pipeline.interceptors().addAll(interceptors);
     }
 
     public DataSource getDataSource() {
@@ -128,7 +127,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
     public <T> T selectOne(String sql, Object[] args, SqlExecutionContext context, Type resultType) {
         SqlRequest request = intercept(context, new SqlRequest(sql, args));
         RowMapper<T> mapper = createRowMapper(resultType);
-        return query(request.sql(), request.argsView(), context, 0, rs -> {
+        return query(request, context, 0, rs -> {
             if (!rs.next()) {
                 return new QueryResult<>(null, 0);
             }
@@ -158,7 +157,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
     @Override
     public <T> List<T> selectList(String sql, Object[] args, SqlExecutionContext context, Type elementType) {
         SqlRequest request = intercept(context, new SqlRequest(sql, args));
-        return executeQuery(request.sql(), request.argsView(), context, createRowMapper(elementType));
+        return executeQuery(request, context, createRowMapper(elementType));
     }
 
     @Override
@@ -170,7 +169,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
         }
         SqlRequest request = intercept(context, new SqlRequest(sql, args));
         RowMapper<T> mapper = createRowMapper(elementType);
-        this.<Void, E>query(request.sql(), request.argsView(), context, fetchSize, rs -> {
+        this.<Void, E>query(request, context, fetchSize, rs -> {
             long rows = 0;
             while (rs.next()) {
                 T row = mapper.mapRow(rs);
@@ -190,37 +189,37 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public TypeConverter getTypeConverter() {
-        return typeConverter;
+        return configuration.typeConverter();
     }
 
     @Override
-    public void setTypeConverter(TypeConverter typeConverter) {
-        this.typeConverter = typeConverter;
+    public synchronized void setTypeConverter(TypeConverter typeConverter) {
+        configuration = configuration.withTypeConverter(typeConverter);
     }
 
     @Override
     public IdGenerator getIdGenerator() {
-        return idGenerator;
+        return configuration.idGenerator();
     }
 
     @Override
-    public void setIdGenerator(IdGenerator idGenerator) {
-        this.idGenerator = idGenerator;
+    public synchronized void setIdGenerator(IdGenerator idGenerator) {
+        configuration = configuration.withIdGenerator(idGenerator);
     }
 
     @Override
     public SqlPagingSupport getSqlPagingSupport() {
-        return sqlPagingSupport;
+        return configuration.pagingSupport();
     }
 
     @Override
     public DbType getDbType() {
-        if (dbType != null) {
-            return dbType;
-        }
+        DbType configured = configuration.dbType();
+        if (configured != null) return configured;
+        DbType cached = inferredDbType;
+        if (cached != null) return cached;
         try (var lease = acquireConnection()) {
-            dbType = DbTypes.infer(lease.connection());
-            return dbType;
+            return inferredDbType = DbTypes.infer(lease.connection());
         } catch (SQLException ex) {
             throw new SqlExecutorException("Failed to open connection for DbType inference", ex);
         }
@@ -228,7 +227,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public SqlGenerator getSqlGenerator() {
-        return sqlGenerator;
+        return configuration.sqlGenerator();
     }
 
     @Override
@@ -239,11 +238,10 @@ public class DefaultSqlExecutor implements SqlExecutor {
     @Override
     public int update(String sql, Object[] args, SqlExecutionContext context) {
         SqlRequest request = intercept(context, new SqlRequest(sql, args));
-        Object[] requestArgs = request.argsView();
         try (var lease = acquireConnection()) {
             try (PreparedStatement statement = lease.connection().prepareStatement(request.sql())) {
                 var log = JdbcSqlLog.start(request.sql(), 0);
-                bindParameters(statement, requestArgs, log);
+                bindParameters(statement, request.argCount(), request::arg, log);
                 int updated = statement.executeUpdate();
                 log.success(context, updated);
                 return updated;
@@ -259,13 +257,13 @@ public class DefaultSqlExecutor implements SqlExecutor {
         return updateAndReturnGeneratedKey(sql, args, SqlExecutionContext.update(this), resultType);
     }
 
+    @Override
     public <T> T updateAndReturnGeneratedKey(String sql, Object[] args, SqlExecutionContext context, Class<T> resultType) {
         SqlRequest request = intercept(context, new SqlRequest(sql, args));
-        Object[] requestArgs = request.argsView();
         try (var lease = acquireConnection()) {
             try (PreparedStatement statement = lease.connection().prepareStatement(request.sql(), Statement.RETURN_GENERATED_KEYS)) {
                 var log = JdbcSqlLog.start(request.sql(), 0);
-                bindParameters(statement, requestArgs, log);
+                bindParameters(statement, request.argCount(), request::arg, log);
                 int updated = statement.executeUpdate();
                 log.success(context, updated);
                 if (updated < 1) {
@@ -273,7 +271,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
                 }
                 try (ResultSet generatedKeys = statement.getGeneratedKeys()) {
                     if (generatedKeys.next()) {
-                        return typeConverter.cast(generatedKeys, 1, resultType);
+                        return getTypeConverter().cast(generatedKeys, 1, resultType);
                     }
                 }
             }
@@ -294,14 +292,7 @@ public class DefaultSqlExecutor implements SqlExecutor {
         if (batchArgs == null || batchArgs.isEmpty()) {
             return new int[0];
         }
-        if (interceptors.isEmpty() || (context != null && !context.isInterceptorEnabled())) {
-            return executeBatches(List.of(OrderedBatch.checked(sql, batchArgs)), batchArgs.size(), context);
-        }
-        var batches = new ArrayList<OrderedBatch>();
-        for (Object[] args : batchArgs) {
-            OrderedBatch.append(batches, intercept(context, new SqlRequest(sql, args)));
-        }
-        return executeBatches(batches, batchArgs.size(), context);
+        return executeBatches(pipeline.prepare(sql, batchArgs, context), batchArgs.size(), context);
     }
 
     @Override
@@ -311,19 +302,17 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public int executeOrderedBatch(List<SqlRequest> requests, SqlExecutionContext context) {
-        if (requests.isEmpty()) {
+        if (requests == null || requests.isEmpty()) {
             return 0;
         }
-        var batches = new ArrayList<OrderedBatch>();
-        for (SqlRequest request : requests) {
-            OrderedBatch.append(batches, intercept(context, request));
-        }
+        var batches = pipeline.prepare(requests, context);
         return OrderedBatch.affectedRows(executeBatches(batches, requests.size(), context));
     }
 
     private int[] executeBatches(List<OrderedBatch> batches, int size, SqlExecutionContext context) {
         try (var lease = acquireConnection()) {
-            return JdbcBatches.execute(lease.connection(), batches, size, context, this::bindParameters);
+            return JdbcBatches.execute(lease.connection(), batches, size, context, (statement, args, log) ->
+                    bindParameters(statement, args == null ? 0 : args.length, i -> args[i], log));
         } catch (SQLException ex) {
             throw new SqlExecutorException("Failed to execute batch", ex);
         }
@@ -331,10 +320,11 @@ public class DefaultSqlExecutor implements SqlExecutor {
 
     @Override
     public <T> List<T> executeQuery(String sql, Object[] args, RowMapper<T> rowMapper) {
-        return executeQuery(sql, args, null, rowMapper);
+        return executeQuery(new SqlRequest(sql, args), null, rowMapper);
     }
 
     /** Resolve wildcard projections without executing the query or fetching any rows. */
+    @Override
     public int projectionWidth(String sql) {
         try (var lease = acquireConnection();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
@@ -345,8 +335,8 @@ public class DefaultSqlExecutor implements SqlExecutor {
         }
     }
 
-    private <T> List<T> executeQuery(String sql, Object[] args, SqlExecutionContext context, RowMapper<T> rowMapper) {
-        return query(sql, args, context, 0, rs -> {
+    private <T> List<T> executeQuery(SqlRequest request, SqlExecutionContext context, RowMapper<T> rowMapper) {
+        return query(request, context, 0, rs -> {
             var results = new ArrayList<T>();
             while (rs.next()) {
                 results.add(rowMapper.mapRow(rs));
@@ -369,15 +359,16 @@ public class DefaultSqlExecutor implements SqlExecutor {
         QueryResult<R> read(ResultSet resultSet) throws SQLException, E;
     }
 
-    private <R, E extends Exception> R query(String sql, Object[] args, SqlExecutionContext context,
+    private <R, E extends Exception> R query(SqlRequest request, SqlExecutionContext context,
                                              int fetchSize, ResultReader<R, E> reader) throws E {
+        String sql = request.sql();
         try (var lease = acquireConnection();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             if (fetchSize > 0) {
                 statement.setFetchSize(fetchSize);
             }
             var log = JdbcSqlLog.start(sql, 0);
-            bindParameters(statement, args, log);
+            bindParameters(statement, request.argCount(), request::arg, log);
             try (ResultSet resultSet = statement.executeQuery()) {
                 QueryResult<R> result = reader.read(resultSet);
                 log.success(context, result.rows());
@@ -406,35 +397,20 @@ public class DefaultSqlExecutor implements SqlExecutor {
     }
 
     private <T> RowMapper<T> createRowMapper(Type elementType) {
-        return RowMappers.create(elementType, typeConverter);
+        return RowMappers.create(elementType, getTypeConverter());
     }
 
     @Override
     public SqlRequest intercept(SqlExecutionContext context, SqlRequest originalRequest) {
-        if (interceptors.isEmpty()) {
-            return originalRequest;
-        }
-        SqlExecutionContext effectiveContext = context == null ? SqlExecutionContext.update(this) : context.withSqlExecutor(this);
-        if (!effectiveContext.isInterceptorEnabled()) {
-            return originalRequest;
-        }
-        SqlExecutionContext interceptorContext = effectiveContext.withoutInterceptors();
-        SqlRequest current = originalRequest;
-        for (SqlInterceptor interceptor : interceptors) {
-            SqlRequest intercepted = interceptor.intercept(interceptorContext, current);
-            if (intercepted == null) {
-                throw new SqlExecutorException("SqlInterceptor returned null request: " + interceptor.getClass().getName());
-            }
-            current = intercepted;
-        }
-        return current;
+        return pipeline.intercept(context, originalRequest);
     }
 
-    private void bindParameters(PreparedStatement statement, Object[] args, JdbcSqlLog log) throws SQLException {
-        int length = args == null ? 0 : args.length;
+    private void bindParameters(PreparedStatement statement, int length, IntFunction<Object> args,
+                                JdbcSqlLog log) throws SQLException {
+        var typeConverter = getTypeConverter();
         Object[] sample = log.nextRow(length);
         for (int i = 0; i < length; i++) {
-            Object value = typeConverter.fieldToColumn(args[i]);
+            Object value = typeConverter.fieldToColumn(args.apply(i));
             statement.setObject(i + 1, value);
             if (sample != null && i < sample.length) {
                 sample[i] = value;

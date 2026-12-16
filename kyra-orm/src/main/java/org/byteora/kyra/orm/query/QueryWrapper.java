@@ -177,11 +177,11 @@ public final class QueryWrapper<R> {
             throw new SqlExecutorException("QueryWrapper requires from(table) before rendering SQL");
         }
         return new QueryDefinition(
-                List.copyOf(selectExpressions),
+                selectExpressions,
                 selectAll,
                 from,
-                List.copyOf(joins),
-                List.copyOf(groupByExpressions),
+                joins,
+                groupByExpressions,
                 having,
                 whereWrapper.toDefinition()
         );
@@ -226,7 +226,7 @@ public final class QueryWrapper<R> {
 
     /**
      * Keyset page ordered by the entity id. A null cursor starts at the first id.
-     * This replaces any previous order and limit.
+     * Replaces ordering and limit for this execution only. Requires one result per entity id.
      */
     public List<R> seek(Object afterExclusive, int size) {
         if (from == null) {
@@ -235,12 +235,18 @@ public final class QueryWrapper<R> {
         if (size < 1) {
             throw new IllegalArgumentException("size must be positive");
         }
-        Column<?, ?> id = from.idColumn();
-        if (afterExclusive != null) {
-            whereWrapper.and(id.gt(afterExclusive));
+        var query = toDefinition();
+        if (!query.joins().isEmpty() || !query.groupByExpressions().isEmpty() || query.having() != null) {
+            throw new SqlExecutorException("seek(...) requires a single ungrouped table; use slice(...) for joins or groups");
         }
-        whereWrapper.orderBy(id.asc()).limit(size);
-        return list();
+        Column<?, ?> id = query.from().idColumn();
+        Condition filter = query.where().condition();
+        if (afterExclusive != null) {
+            filter = Conditions.and(filter, id.gt(afterExclusive));
+        }
+        var window = new WhereDefinition(filter, List.of(id.asc()), size, null);
+        SqlRequest request = renderQuery(query.withWhere(window));
+        return sqlExecutor.selectList(request.sql(), request.args(), context("seek"), resultType);
     }
 
     public boolean exists() {

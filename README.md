@@ -21,6 +21,7 @@
 
 | Module | Artifact | Description |
 | --- | --- | --- |
+| Version alignment | `kyra-bom` | Constraints for runtime, processor and integration modules; no runtime dependencies |
 | Core runtime | `kyra-core` | `@Reflect`, `Reflector`, `ReflectorRegistry`, shared runtime |
 | ORM | `kyra-orm` | SQL execution, `DSLContext`, `BaseMapper`, Wrapper DSL, dialect SPI |
 | JSON | `kyra-json` | Reflection-free JSON databind |
@@ -63,10 +64,16 @@
 
 ### 1. Dependencies
 
+Starting with 1.3.0, import the BOM on both the runtime and annotation processor configurations.
+`$latest` below denotes the same Kyra version throughout. Explicitly versioned coordinates still work.
+
 ```kotlin
+val latest = "1.3.0"
 dependencies {
-    implementation("org.byteora:kyra-orm:$latest")
-    annotationProcessor("org.byteora:kyra-orm-processor:$latest")
+    implementation(platform("org.byteora:kyra-bom:$latest"))
+    annotationProcessor(platform("org.byteora:kyra-bom:$latest"))
+    implementation("org.byteora:kyra-orm")
+    annotationProcessor("org.byteora:kyra-orm-processor")
 }
 ```
 
@@ -77,8 +84,14 @@ dependencies {
     implementation(project(":kyra-orm"))
     annotationProcessor(project(":kyra-orm-processor"))
 }
+```
 
+For both dependency setups, declare mapper XML as a compilation input so XML-only changes regenerate mappers:
+
+```kotlin
 tasks.withType<JavaCompile>().configureEach {
+    inputs.files(fileTree("src/main/resources/mapper") { include("**/*.xml") })
+        .withPropertyName("kyraMapperXml").withPathSensitivity(PathSensitivity.RELATIVE)
     options.compilerArgs.add("-Akyra.mapper=${project.projectDir}/src/main/resources/mapper")
     options.compilerArgs.add("-Akyra.module=${project.name}")
 }
@@ -165,8 +178,8 @@ Object value = reflector.get(user, "name");
 
 ```kotlin
 dependencies {
-    implementation("org.byteora:kyra-json:2.0.0")
-    annotationProcessor("org.byteora:kyra-processor:2.0.0")
+    implementation("org.byteora:kyra-json:$latest")
+    annotationProcessor("org.byteora:kyra-processor:$latest")
 }
 ```
 
@@ -289,12 +302,30 @@ dataSource.setURL("jdbc:h2:mem:test;MODE=MySQL;DB_CLOSE_DELAY=-1");
 dataSource.setUser("sa");
 dataSource.setPassword("");
 
-SqlExecutor sqlExecutor = new DefaultSqlExecutor(dataSource);
+var config = SqlConfiguration.defaults().withWriteBatchSize(512);
+var sqlExecutor = new DefaultSqlExecutor(dataSource, config);
 DSLContext dsl = new DSLContext(sqlExecutor);
-UserMapper userMapper = new UserMapperImpl(sqlExecutor);
+var registry = MapperRegistry.load();
+UserMapper userMapper = registry.create(UserMapper.class, sqlExecutor);
 
 User user = userMapper.selectById(1L);
 ```
+
+`org.byteora.kyra.orm.mapper.MapperRegistry` loads generated `MapperFactory` services from all modules.
+Reuse one registry per application and pass the executor when creating a mapper. `factory(UserMapper.class).table()`
+returns the registered entity table if present. XML-only mappers need not have one. Direct construction
+with `new UserMapperImpl(sqlExecutor)` still works. Merge `META-INF/services` entries in shaded JARs
+and perform a clean build after upgrading the processor.
+
+Spring Boot uses generated factories; Quarkus reads `MapperBinding` at build time. `@KyraScan` still
+limits registration. Packages with no indexed match fall back to `Impl` discovery. Recompile mixed
+legacy and new artifacts under the same package together, or temporarily set `kyra.mapper.legacy-scan=true`
+on Spring Boot.
+
+`SqlConfiguration` holds immutable settings with shared service references. Legacy executor setters still
+work. Mutable query builders are not thread-safe. Execution snapshots built-in conditions, collections and
+ordering, but does not deep-copy custom SQL nodes or bound objects. Interceptors can use `SqlRequest.argCount()`
+and `arg(i)` to read arguments and `withArgs(...)` to replace them.
 
 ### SQL Debug Logging
 
@@ -308,7 +339,7 @@ Spring Boot example:
 ```yaml
 logging:
   level:
-    org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor: DEBUG
+    org.byteora.kyra.orm.runtime.jdbc.JdbcSqlLog: DEBUG
 ```
 
 ## Query API
@@ -332,7 +363,8 @@ User user = userMapper.one(UserTable.TABLE.id.eq(1L));
 ```
 
 `BaseMapper` also provides `count`, `exists`, `page`, `insert`, `updateById`, `update`, and delete
-operations. `delete` and `update` without a condition are rejected before execution; use
+operations. `delete` and `update` reject missing or provably true built-in conditions (e.g. empty
+`notIn`). This does not analyze custom SQL or interceptor rewrites. Use
 `deleteAll()` or `updateAll(...)` to affect every row. `setAllowsUnqualifiedWrites(true)` restores
 the previous behavior.
 
@@ -380,7 +412,9 @@ An ungrouped `SELECT COUNT(*)` returns a row even when its value is zero, so `ex
 Do not combine `page()` with `limit()`. The default pager rejects outer paging clauses in XML
 or interceptor-generated SQL before executing the query. Use `slice(current, size)` when the total
 is unnecessary; its `total` is null. `seek(lastId, size)` reads the next id-ordered batch without a
-count query. An `IN` or `NOT IN` list longer than 1,000 values is split into `OR` or `AND` groups.
+count query or changing the original query. A null cursor restarts at the first row. Use it only
+for a single table with one row per id; use `slice` for joins and groups.
+An `IN` or `NOT IN` list longer than 1,000 values is split into `OR` or `AND` groups.
 Built-in dialects support 64-bit offsets;
 custom paging renderers should bind `PageClause.offsetValue()` directly. Custom SQL generators with their own dialect registry
 should expose it via `dialect(DbType)` so pagination and counts use the same dialect.
@@ -693,9 +727,9 @@ For local files, prefer `KyraExcel.open(path)`: it parses XML directly from the 
 without buffering a whole worksheet's bytes or loading embedded images. `KyraExcel.read(inputStream)`
 accepts any `InputStream` and buffers the decompressed entries first. Both APIs still build XML trees
 and the workbook in memory; neither streams rows to the caller. `KyraExcel.readRows(path)` and
-`readRows(inputStream)` visit rows directly. A file is parsed from its ZIP entry, and a stream spills
-only the selected worksheet to a temporary file, discarding images and other unused parts. Return
-false from the row callback to stop.
+`readRows(inputStream)` visit rows directly. A file is parsed from its ZIP entry. A stream stages
+XML on disk until relationships are resolved, retaining only worksheet files and discarding images.
+Shared strings stay in memory. Return false to stop and use try-with-resources to close the reader.
 
 Worksheet relationships are identified by XML namespace. Workbook relationships also locate shared
 strings and styles. Missing worksheet data, invalid shared string indexes and malformed booleans

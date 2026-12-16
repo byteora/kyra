@@ -18,6 +18,9 @@ import java.lang.reflect.Type;
 import java.sql.Statement;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -124,6 +127,59 @@ public class BaseMapperImplIdStrategyTest {
         assertThrows(SqlExecutorException.class, () -> executor.executeOrderedBatch(List.of(a)));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentFirstUseCannotObserveAPartiallyBuiltWritePlan() throws Exception {
+        var original = ReflectorRegistry.get(ManualIdEntity.class);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var blocked = new java.util.concurrent.atomic.AtomicBoolean();
+        var slow = (Reflector<ManualIdEntity>) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{Reflector.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("fieldIndex") && blocked.compareAndSet(false, true)) {
+                        started.countDown();
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    }
+                    return method.invoke(original, args);
+                });
+        ReflectorRegistry.register(ManualIdEntity.class, slow);
+        var mapper = new BaseMapperImpl<>(new RecordingSqlExecutor(), ManualIdEntity.class);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = threads.submit(() -> mapper.insert(new ManualIdEntity(1L, "first")));
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                assertEquals(1, mapper.insert(new ManualIdEntity(2L, "second")));
+            } finally {
+                release.countDown();
+            }
+            assertEquals(1, first.get(5, TimeUnit.SECONDS));
+        } finally {
+            ReflectorRegistry.register(ManualIdEntity.class, original);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void generatedKeyUsesThePlanThatRenderedTheInsertEvenAfterReplacement() {
+        var original = ReflectorRegistry.get(AutoIdEntity.class);
+        var replacement = (Reflector<AutoIdEntity>) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{Reflector.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("set")) throw new AssertionError("Mixed write plans");
+                    return method.invoke(original, args);
+                });
+        var executor = new RecordingSqlExecutor();
+        executor.generatedKey = 77L;
+        executor.onGeneratedKey = () -> ReflectorRegistry.register(AutoIdEntity.class, replacement);
+        var mapper = new BaseMapperImpl<>(executor, AutoIdEntity.class);
+        var entity = new AutoIdEntity(null, "auto");
+        try {
+            assertEquals(1, mapper.insert(entity));
+            assertEquals(77L, entity.getId());
+        } finally {
+            ReflectorRegistry.register(AutoIdEntity.class, original);
+        }
+    }
+
     private static final class RecordingSqlExecutor implements SqlExecutor {
         private int batchCalls;
         private int status = 1;
@@ -135,6 +191,7 @@ public class BaseMapperImplIdStrategyTest {
         private String lastBatchSql;
         private List<Object[]> lastBatchArgs;
         private Object generatedKey;
+        private Runnable onGeneratedKey = () -> {};
 
         @Override
         public <T> T selectOne(String sql, Object[] args, Class<T> resultType) {
@@ -157,6 +214,7 @@ public class BaseMapperImplIdStrategyTest {
         public <T> T updateAndReturnGeneratedKey(String sql, Object[] args, Class<T> resultType) {
             this.lastSql = sql;
             this.lastArgs = args;
+            onGeneratedKey.run();
             return generatedKey == null ? null : resultType.cast(generatedKey);
         }
 

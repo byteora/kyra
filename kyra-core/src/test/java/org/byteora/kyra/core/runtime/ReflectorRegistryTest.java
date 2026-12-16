@@ -1,6 +1,7 @@
 package org.byteora.kyra.core.runtime;
 
 import org.byteora.kyra.core.annotation.Reflect;
+import org.byteora.kyra.core.runtime.internal.ReflectorPlan;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -32,10 +33,15 @@ public class ReflectorRegistryTest {
     @Test
     void shouldReplaceRegistryEntries() {
         ReflectorRegistry.installAll();
+        var first = ReflectorPlan.resolve(Alpha.class, ReflectorRegistry.get(Alpha.class));
+        assertSame(first, ReflectorPlan.resolve(Alpha.class, ReflectorRegistry.get(Alpha.class)));
         Reflector<Alpha> replacementReflector = GeneratedReflectors.load(Alpha.class);
         ReflectorRegistry.register(Alpha.class, replacementReflector);
 
         assertSame(replacementReflector, ReflectorRegistry.get(Alpha.class));
+        var second = ReflectorPlan.resolve(Alpha.class, ReflectorRegistry.get(Alpha.class));
+        assertNotSame(first, second);
+        assertSame(second, ReflectorPlan.resolve(Alpha.class, replacementReflector));
     }
 
     @Test

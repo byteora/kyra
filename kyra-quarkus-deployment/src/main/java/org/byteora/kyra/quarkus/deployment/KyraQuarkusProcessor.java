@@ -1,6 +1,8 @@
 package org.byteora.kyra.quarkus.deployment;
 
 import org.byteora.kyra.orm.annotation.KyraScan;
+import org.byteora.kyra.orm.mapper.MapperBinding;
+import org.byteora.kyra.orm.mapper.MapperFactory;
 import org.byteora.kyra.orm.query.TableInstaller;
 import org.byteora.kyra.core.runtime.ReflectorInstaller;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
@@ -19,6 +21,7 @@ import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
 
 import java.lang.reflect.Modifier;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
@@ -26,6 +29,8 @@ class KyraQuarkusProcessor {
     private static final DotName KYRA_SCAN = DotName.createSimple(KyraScan.class.getName());
     private static final DotName REFLECTOR_INSTALLER = DotName.createSimple(ReflectorInstaller.class.getName());
     private static final DotName TABLE_INSTALLER = DotName.createSimple(TableInstaller.class.getName());
+    private static final DotName MAPPER_BINDING = DotName.createSimple(MapperBinding.class.getName());
+    private static final DotName MAPPER_FACTORY = DotName.createSimple(MapperFactory.class.getName());
     private static final DotName DEPENDENT_SCOPE = DotName.createSimple(Dependent.class.getName());
 
     @BuildStep
@@ -43,9 +48,11 @@ class KyraQuarkusProcessor {
         collectKyraScanMapperPackages(index, mapperPackages);
         Set<String> reflectorInstallers = findInstallerImplementations(index, REFLECTOR_INSTALLER);
         Set<String> tableInstallers = findInstallerImplementations(index, TABLE_INSTALLER);
+        Set<String> mapperFactories = findInstallerImplementations(index, MAPPER_FACTORY);
         Set<String> installerImplementations = new LinkedHashSet<>();
         installerImplementations.addAll(reflectorInstallers);
         installerImplementations.addAll(tableInstallers);
+        installerImplementations.addAll(mapperFactories);
         if (!installerImplementations.isEmpty()) {
             reflectiveClasses.produce(ReflectiveClassBuildItem.builder(installerImplementations.toArray(String[]::new))
                     .methods()
@@ -56,6 +63,9 @@ class KyraQuarkusProcessor {
         }
         if (!tableInstallers.isEmpty()) {
             serviceProviders.produce(new ServiceProviderBuildItem(TableInstaller.class.getName(), tableInstallers));
+        }
+        if (!mapperFactories.isEmpty()) {
+            serviceProviders.produce(new ServiceProviderBuildItem(MapperFactory.class.getName(), mapperFactories));
         }
 
         Set<String> mapperImplementations = findMapperImplementations(index, mapperPackages);
@@ -94,12 +104,26 @@ class KyraQuarkusProcessor {
         if (mapperPackages.isEmpty()) {
             return mapperImplementations;
         }
+        var legacyPackages = new LinkedHashSet<>(mapperPackages);
+        var bindings = new LinkedHashMap<String, String>();
+        for (AnnotationInstance binding : index.getAnnotations(MAPPER_BINDING)) {
+            String mapper = binding.value("mapper").asClass().name().toString();
+            if (!matchesMapperPackage(mapper, mapperPackages)) continue;
+            String impl = binding.value("implementation").asClass().name().toString();
+            String previous = bindings.putIfAbsent(mapper, impl);
+            if (previous != null && !previous.equals(impl)) {
+                throw new IllegalStateException("Conflicting mapper implementations for " + mapper);
+            }
+            legacyPackages.removeIf(pkg -> mapper.startsWith(pkg + "."));
+            mapperImplementations.add(impl);
+        }
+        if (legacyPackages.isEmpty()) return mapperImplementations;
         for (ClassInfo classInfo : index.getKnownClasses()) {
             if (!Modifier.isInterface(classInfo.flags())) {
                 continue;
             }
             String interfaceName = classInfo.name().toString();
-            if (!matchesMapperPackage(interfaceName, mapperPackages)) {
+            if (!matchesMapperPackage(interfaceName, legacyPackages)) {
                 continue;
             }
             String implClassName = interfaceName + "Impl";

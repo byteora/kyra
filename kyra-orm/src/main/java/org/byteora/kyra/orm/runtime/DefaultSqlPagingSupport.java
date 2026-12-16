@@ -4,8 +4,6 @@ import org.byteora.kyra.orm.query.Page;
 import org.byteora.kyra.orm.query.Paging;
 import org.byteora.kyra.orm.runtime.dialect.PageClause;
 import org.byteora.kyra.orm.runtime.dialect.RenderContext;
-import org.byteora.kyra.orm.runtime.dialect.impl.DefaultCountQueryRewriter;
-import org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor;
 
 import java.lang.reflect.Type;
 import java.util.List;
@@ -19,6 +17,17 @@ public class DefaultSqlPagingSupport implements SqlPagingSupport {
     @Override
     public <T> Page<T> page(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args,
                             Paging paging, Type elementType) {
+        return window(sqlExecutor, context, sql, args, paging, elementType, true);
+    }
+
+    @Override
+    public <T> Page<T> slice(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args,
+                             Paging paging, Type elementType) {
+        return window(sqlExecutor, context, sql, args, paging, elementType, false);
+    }
+
+    private <T> Page<T> window(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args,
+                               Paging paging, Type elementType, boolean count) {
         int current = paging == null || paging.getCurrent() == null || paging.getCurrent() < 1 ? 1 : paging.getCurrent();
         int size = paging == null || paging.getSize() == null || paging.getSize() < 1 ? 10 : paging.getSize();
         SqlExecutionContext select = context == null ? SqlExecutionContext.select(sqlExecutor) : context;
@@ -27,8 +36,8 @@ public class DefaultSqlPagingSupport implements SqlPagingSupport {
         long offset = (current - 1L) * size;
         SqlRequest pageRequest = buildPageRequest(sqlExecutor, finalRequest.sql(), finalRequest.args(), size, offset);
         // A custom count rewriter may rearrange its array; page bindings must remain untouched.
-        long total = executeCount(sqlExecutor, finalRequest.sql(), finalRequest.args());
-        if (offset >= total) {
+        Long total = count ? executeCount(sqlExecutor, finalRequest.sql(), finalRequest.args()) : null;
+        if (total != null && offset >= total) {
             return new Page<>(current, size, total, List.of());
         }
         List<T> records = sqlExecutor.selectList(
@@ -38,20 +47,6 @@ public class DefaultSqlPagingSupport implements SqlPagingSupport {
                 elementType
         );
         return new Page<>(current, size, total, records);
-    }
-
-    @Override
-    public <T> Page<T> slice(SqlExecutor sqlExecutor, SqlExecutionContext context, String sql, Object[] args,
-                             Paging paging, Type elementType) {
-        int current = paging == null || paging.getCurrent() == null || paging.getCurrent() < 1 ? 1 : paging.getCurrent();
-        int size = paging == null || paging.getSize() == null || paging.getSize() < 1 ? 10 : paging.getSize();
-        SqlExecutionContext select = context == null ? SqlExecutionContext.select(sqlExecutor) : context;
-        SqlRequest finalRequest = sqlExecutor.intercept(select, new SqlRequest(sql, args));
-        long offset = (current - 1L) * size;
-        SqlRequest pageRequest = buildPageRequest(sqlExecutor, finalRequest.sql(), finalRequest.args(), size, offset);
-        List<T> records = sqlExecutor.selectList(
-                pageRequest.sql(), pageRequest.args(), select.withoutInterceptors(), elementType);
-        return new Page<>(current, size, null, records);
     }
 
     @Override
@@ -87,10 +82,6 @@ public class DefaultSqlPagingSupport implements SqlPagingSupport {
         var dialect = sqlExecutor.getSqlGenerator().dialect(sqlExecutor.getDbType());
         var rewriter = dialect.countQueryRewriter();
         var context = new RenderContext(dialect);
-        if (dialect.dbType() == DbType.H2 && rewriter instanceof DefaultCountQueryRewriter builtin
-                && sqlExecutor instanceof DefaultSqlExecutor jdbc) {
-            return builtin.rewriteRaw(sql, args, context, jdbc::projectionWidth);
-        }
-        return rewriter.rewriteRaw(sql, args, context);
+        return rewriter.rewriteRaw(sql, args, context, sqlExecutor::projectionWidth);
     }
 }

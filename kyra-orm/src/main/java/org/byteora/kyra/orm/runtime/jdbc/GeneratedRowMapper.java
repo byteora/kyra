@@ -5,6 +5,7 @@ import org.byteora.kyra.core.runtime.Reflector;
 import org.byteora.kyra.core.runtime.ReflectorRegistry;
 import org.byteora.kyra.core.runtime.ParameterInfo;
 import org.byteora.kyra.core.runtime.RuntimeTypes;
+import org.byteora.kyra.core.runtime.internal.ReflectorPlan;
 import org.byteora.kyra.orm.runtime.RowMapper;
 import org.byteora.kyra.orm.runtime.SqlExecutorException;
 import org.byteora.kyra.orm.runtime.TypeConverter;
@@ -103,12 +104,16 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     }
 
     private static MappingPlan buildMappingPlan(Class<?> type, Type genericType, Reflector<?> reflector) {
-        ParameterInfo[] constructorParams = resolveConstructorParams(reflector, type);
+        var metadata = ReflectorPlan.resolve(type, reflector);
+        ParameterInfo[] constructorParams = metadata.parameters();
+        if (type.isRecord() && constructorParams.length == 0) {
+            throw new SqlExecutorException("No constructor metadata available for record type: " + type.getName());
+        }
         Map<TypeVariable<?>, Class<?>> typeVariables = resolveTypeVariables(type, genericType);
         Object[] constructorDefaults = buildConstructorDefaults(constructorParams, typeVariables);
 
-        FieldBinding[] bindings = buildFieldBindings(reflector, constructorParams, type.isRecord(), typeVariables);
-        Map<String, FieldBinding> fieldByKey = buildFieldIndex(bindings, reflector);
+        FieldBinding[] bindings = buildFieldBindings(metadata, constructorParams, type.isRecord(), typeVariables);
+        Map<String, FieldBinding> fieldByKey = buildFieldIndex(bindings, metadata);
 
         int setterCount = countSetterSlots(bindings);
         int[] setterFieldIndex = buildSetterFieldIndex(bindings, setterCount);
@@ -244,14 +249,6 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         return hasSetters ? Strategy.CONSTRUCTOR_WITH_SETTERS : Strategy.CONSTRUCTOR_ONLY;
     }
 
-    private static ParameterInfo[] resolveConstructorParams(Reflector<?> reflector, Class<?> type) {
-        ParameterInfo[] params = reflector.getClassInfo() == null ? null : reflector.getClassInfo().params();
-        if (type.isRecord() && (params == null || params.length == 0)) {
-            throw new SqlExecutorException("No constructor metadata available for record type: " + type.getName());
-        }
-        return params == null ? new ParameterInfo[0] : params;
-    }
-
     private static Object[] buildConstructorDefaults(ParameterInfo[] params, Map<TypeVariable<?>, Class<?>> typeVariables) {
         Object[] defaults = new Object[params.length];
         for (int i = 0; i < params.length; i++) {
@@ -260,16 +257,15 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         return defaults;
     }
 
-    private static FieldBinding[] buildFieldBindings(Reflector<?> reflector,
+    private static FieldBinding[] buildFieldBindings(ReflectorPlan metadata,
                                                      ParameterInfo[] constructorParams,
                                                      boolean isRecord,
                                                      Map<TypeVariable<?>, Class<?>> typeVariables) {
-        String[] fieldNames = reflector.getFields();
-        FieldBinding[] bindings = new FieldBinding[fieldNames.length];
+        FieldBinding[] bindings = new FieldBinding[metadata.size()];
         int setterSlot = 0;
-        for (int i = 0; i < fieldNames.length; i++) {
-            String fieldName = fieldNames[i];
-            FieldInfo fieldInfo = reflector.getField(i);
+        for (int i = 0; i < bindings.length; i++) {
+            String fieldName = metadata.name(i);
+            FieldInfo fieldInfo = metadata.field(i);
             if (fieldInfo == null) {
                 throw new SqlExecutorException("Missing field metadata for property: " + fieldName);
             }
@@ -289,7 +285,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
      * lowercase alias (when present). This lets {@link #resolveField(String)} succeed with at most
      * two map lookups and no per-column string transformations at runtime.
      */
-    private static Map<String, FieldBinding> buildFieldIndex(FieldBinding[] bindings, Reflector<?> reflector) {
+    private static Map<String, FieldBinding> buildFieldIndex(FieldBinding[] bindings, ReflectorPlan metadata) {
         Map<String, FieldBinding> index = new HashMap<>(bindings.length * 4);
         for (FieldBinding binding : bindings) {
             String name = binding.fieldName;
@@ -297,7 +293,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
             claim(index, name.toLowerCase(Locale.ROOT), binding);
             claim(index, camelToSnake(name), binding);
 
-            FieldInfo fieldInfo = reflector.getField(binding.fieldIndex);
+            FieldInfo fieldInfo = metadata.field(binding.fieldIndex);
             String alias = fieldInfo == null ? null : fieldInfo.alias();
             if (alias != null && !alias.isBlank()) {
                 claim(index, alias, binding);

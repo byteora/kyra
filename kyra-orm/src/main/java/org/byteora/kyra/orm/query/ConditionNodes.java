@@ -2,8 +2,9 @@ package org.byteora.kyra.orm.query;
 
 import org.byteora.kyra.orm.runtime.dialect.RenderContext;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -54,6 +55,8 @@ final class ConditionNodes {
                        boolean whenEmptyAlwaysTrue) implements ConditionNode {
         InCondition {
             expression = Expressions.reference(expression);
+            // Keep null elements (SQL NULL) but freeze membership before validation and rendering.
+            items = Collections.unmodifiableList(Arrays.asList(items.toArray()));
         }
 
         @Override
@@ -73,7 +76,7 @@ final class ConditionNodes {
             int sqlStart = sql.length();
             expression.appendTo(context);
             String rendered = sql.substring(sqlStart);
-            var expressionArgs = List.copyOf(context.args().subList(argStart, context.args().size()));
+            var expressionArgs = context.args().subList(argStart, context.args().size()).toArray();
             sql.setLength(sqlStart);
             context.args().subList(argStart, context.args().size()).clear();
             String joiner = "NOT IN".equals(operator) ? " AND " : " OR ";
@@ -84,7 +87,7 @@ final class ConditionNodes {
                 if (!first) sql.append(joiner);
                 first = false;
                 sql.append(rendered).append(' ').append(operator).append(" (");
-                context.args().addAll(expressionArgs);
+                Collections.addAll(context.args(), expressionArgs);
                 for (int count = 0; count < chunk && iterator.hasNext(); count++) {
                     if (count > 0) sql.append(", ");
                     sql.append('?');
@@ -136,25 +139,59 @@ final class ConditionNodes {
         }
     }
 
-    record CompositeCondition(String operator, List<Condition> conditions) implements ConditionNode {
+    record CompositeCondition(String operator, List<Condition> conditions, boolean grouped) implements ConditionNode {
+        CompositeCondition(String operator, List<Condition> conditions) {
+            this(operator, conditions, true);
+        }
+
+        CompositeCondition {
+            conditions = List.copyOf(conditions);
+        }
+
         @Override
         public void appendTo(RenderContext context) {
-            context.sql().append('(');
+            if (grouped) context.sql().append('(');
             for (int i = 0; i < conditions.size(); i++) {
                 if (i > 0) {
                     context.sql().append(' ').append(operator).append(' ');
                 }
-                conditions.get(i).appendTo(context);
+                Condition child = conditions.get(i);
+                boolean wrap = "AND".equals(operator) && child instanceof CompositeCondition nested
+                        && !nested.grouped() && "OR".equals(nested.operator());
+                if (wrap) context.sql().append('(');
+                child.appendTo(context);
+                if (wrap) context.sql().append(')');
             }
-            context.sql().append(')');
+            if (grouped) context.sql().append(')');
         }
     }
 
-    private static List<Object> copy(Iterable<?> values) {
-        List<Object> items = new ArrayList<>();
-        for (Object value : values) {
-            items.add(value);
+    enum Truth { TRUE, FALSE, UNKNOWN }
+
+    /** Only fold constants produced by the DSL, never guess the meaning of custom SQL. */
+    static Truth truth(Condition condition) {
+        if (condition instanceof InCondition in && in.items().isEmpty()) {
+            return in.whenEmptyAlwaysTrue() ? Truth.TRUE : Truth.FALSE;
         }
-        return List.copyOf(items);
+        if (condition instanceof GroupCondition group) return truth(group.condition());
+        if (condition instanceof NotCondition not) {
+            return switch (truth(not.condition())) {
+                case TRUE -> Truth.FALSE;
+                case FALSE -> Truth.TRUE;
+                case UNKNOWN -> Truth.UNKNOWN;
+            };
+        }
+        if (condition instanceof CompositeCondition composite) {
+            boolean and = "AND".equals(composite.operator());
+            Truth decisive = and ? Truth.FALSE : Truth.TRUE;
+            Truth result = and ? Truth.TRUE : Truth.FALSE;
+            for (Condition child : composite.conditions()) {
+                Truth value = truth(child);
+                if (value == decisive) return value;
+                if (value == Truth.UNKNOWN) result = value;
+            }
+            return result;
+        }
+        return Truth.UNKNOWN;
     }
 }

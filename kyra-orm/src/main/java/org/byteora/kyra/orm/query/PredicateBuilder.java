@@ -343,14 +343,24 @@ public final class PredicateBuilder {
         if (segments.isEmpty()) {
             return null;
         }
-        return (ConditionNode) context -> {
-            for (int i = 0; i < segments.size(); i++) {
-                if (i > 0) {
-                    context.sql().append(' ').append(segments.get(i).operator()).append(' ');
-                }
-                segments.get(i).condition().appendTo(context);
+        if (segments.size() == 1) return segments.getFirst().condition();
+        // Preserve SQL precedence (a OR b AND c) without retaining this mutable builder.
+        var alternatives = new ArrayList<Condition>();
+        var conjunction = new ArrayList<Condition>();
+        for (Segment segment : segments) {
+            if (!conjunction.isEmpty() && "OR".equals(segment.operator())) {
+                alternatives.add(chain("AND", conjunction));
+                conjunction.clear();
             }
-        };
+            conjunction.add(segment.condition());
+        }
+        alternatives.add(chain("AND", conjunction));
+        return chain("OR", alternatives);
+    }
+
+    private static Condition chain(String operator, List<Condition> conditions) {
+        return conditions.size() == 1 ? conditions.getFirst()
+                : new ConditionNodes.CompositeCondition(operator, conditions, false);
     }
 
     private Condition nested(Consumer<PredicateBuilder> consumer) {

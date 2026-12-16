@@ -1,12 +1,13 @@
 package org.byteora.kyra.excel;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,8 +23,8 @@ import org.w3c.dom.Element;
 
 /**
  * Forward-only worksheet reader. A file is read from the ZIP entry directly.
- * A non-seekable stream keeps workbook metadata in memory and spills worksheet XML to temporary files,
- * discarding embedded images and other unused parts.
+ * A non-seekable stream stages XML parts until workbook relationships are known.
+ * Only worksheets remain on disk during iteration. Shared strings are held in memory.
  */
 public final class StreamingExcelReader implements AutoCloseable {
     private final NumberReadMode numberMode;
@@ -58,11 +59,7 @@ public final class StreamingExcelReader implements AutoCloseable {
         }
         ZipFile zip = new ZipFile(path.toFile());
         try {
-            Element workbook = xml(zip, "xl/workbook.xml");
-            Element relationships = xml(zip, "xl/_rels/workbook.xml.rels");
-            var links = relationships(relationships);
-            return new StreamingExcelReader(numberMode, zip, null, sheets(workbook, links),
-                    Map.of(), sharedStrings(zip, links.strings()));
+            return load(numberMode, zip, null, Map.of());
         } catch (RuntimeException | IOException failure) {
             zip.close();
             throw failure;
@@ -78,19 +75,14 @@ public final class StreamingExcelReader implements AutoCloseable {
         Objects.requireNonNull(numberMode, "numberMode");
         Path temporary = Files.createTempDirectory("kyra-xlsx-");
         Map<String, Path> spilled = new LinkedHashMap<>();
-        byte[] workbook = null;
-        byte[] relationships = null;
-        byte[] strings = null;
         try (ZipInputStream zip = new ZipInputStream(inputStream)) {
             byte[] buffer = new byte[8192];
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
                 if (entry.isDirectory()) continue;
                 String name = entry.getName().replace('\\', '/');
-                if (name.equals("xl/workbook.xml")) workbook = zip.readAllBytes();
-                else if (name.equals("xl/_rels/workbook.xml.rels")) relationships = zip.readAllBytes();
-                else if (name.equals("xl/sharedStrings.xml")) strings = zip.readAllBytes();
-                else if (name.startsWith("xl/worksheets/") && name.endsWith(".xml") && !name.contains("/_rels/")) {
+                if (name.endsWith(".xml") || name.equals("xl/_rels/workbook.xml.rels")) {
+                    if (spilled.containsKey(name)) throw new IOException("Duplicate xlsx part: " + name);
                     Path file = temporary.resolve(spilled.size() + ".xml");
                     Files.copy(zip, file);
                     spilled.put(name, file);
@@ -104,19 +96,39 @@ public final class StreamingExcelReader implements AutoCloseable {
             delete(temporary);
             throw failure;
         }
-        if (workbook == null) {
-            delete(temporary);
-            throw new IOException("Invalid xlsx file: missing xl/workbook.xml");
-        }
         try {
-            var links = relationships(relationships == null ? null : XmlSupport.parse(new ByteArrayInputStream(relationships), true));
-            var parsed = sheets(XmlSupport.parse(new ByteArrayInputStream(workbook), true), links);
-            List<String> shared = strings == null ? List.of() : sharedStrings(new ByteArrayInputStream(strings));
-            return new StreamingExcelReader(numberMode, null, temporary, parsed, spilled, shared);
-        } catch (RuntimeException failure) {
+            return load(numberMode, null, temporary, spilled);
+        } catch (RuntimeException | IOException failure) {
             delete(temporary);
             throw failure;
         }
+    }
+
+    private static StreamingExcelReader load(NumberReadMode mode, ZipFile zip, Path temporary,
+                                             Map<String, Path> spilled) throws IOException {
+        XlsxReader.Parts parts = name -> {
+            if (zip != null) {
+                ZipEntry entry = zip.getEntry(name);
+                return entry == null ? null : zip.getInputStream(entry);
+            }
+            Path path = spilled.get(name);
+            return path == null ? null : Files.newInputStream(path);
+        };
+        var links = XlsxReader.parseRelationships(parts.xml("xl/_rels/workbook.xml.rels"));
+        var sheets = sheets(parts.workbookRoot(), links);
+        var strings = XlsxReader.parseSharedStrings(parts.xml(links.strings()));
+        if (temporary != null) {
+            var keep = new HashSet<>(sheets.values());
+            var entries = spilled.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                if (!keep.contains(entry.getKey())) {
+                    Files.delete(entry.getValue());
+                    entries.remove();
+                }
+            }
+        }
+        return new StreamingExcelReader(mode, zip, temporary, sheets, spilled, strings);
     }
 
     public List<String> sheetNames() {
@@ -127,11 +139,9 @@ public final class StreamingExcelReader implements AutoCloseable {
         Objects.requireNonNull(consumer, "consumer");
         String path = sheets.get(sheetName);
         if (path == null) throw new IOException("Missing worksheet: " + sheetName);
-        InputStream input = openSheet(path);
-        try {
-            readSheet(input, consumer);
-        } finally {
-            input.close();
+        if (closed) throw new IOException("Reader is closed");
+        try (InputStream input = openSheet(path)) {
+            readSheet(input, sheetName, consumer);
         }
     }
 
@@ -154,14 +164,17 @@ public final class StreamingExcelReader implements AutoCloseable {
         return Files.newInputStream(file);
     }
 
-    private void readSheet(InputStream input, ExcelRowConsumer consumer) throws IOException {
+    private void readSheet(InputStream input, String sheet, ExcelRowConsumer consumer) throws IOException {
         XMLStreamReader reader = null;
         try {
             reader = factory().createXMLStreamReader(input);
             var columns = new ArrayList<Integer>();
             var values = new ArrayList<Object>();
             var formulas = new ArrayList<String>();
+            var seenRows = new BitSet();
+            var seenColumns = new BitSet();
             int rowNumber = 0;
+            boolean inferRow = false;
             int nextColumn = 1;
             String type = "";
             String formula = null;
@@ -169,13 +182,18 @@ public final class StreamingExcelReader implements AutoCloseable {
             String inline = null;
             int column = 0;
             boolean inCell = false;
-            boolean inInline = false;
+            boolean inData = false;
             while (reader.hasNext()) {
                 int event = reader.next();
                 if (event == XMLStreamConstants.START_ELEMENT) {
+                    if ("sheetData".equals(reader.getLocalName())) inData = true;
+                    if (!inData) continue;
                     switch (reader.getLocalName()) {
                         case "row" -> {
-                            rowNumber = attributeInt(reader, "r", rowNumber + 1);
+                            String index = attribute(reader, "r").strip();
+                            inferRow = index.isEmpty();
+                            rowNumber = inferRow ? rowNumber + 1 : parseInt(index);
+                            seenColumns.clear();
                             nextColumn = 1;
                             columns.clear();
                             values.clear();
@@ -185,33 +203,50 @@ public final class StreamingExcelReader implements AutoCloseable {
                             inCell = true;
                             type = attribute(reader, "t");
                             String reference = attribute(reader, "r");
-                            column = reference.isEmpty() ? nextColumn : CellRef.parse(reference).column();
+                            try {
+                                CellRef ref;
+                                if (reference.isBlank()) {
+                                    ref = new CellRef(rowNumber, nextColumn);
+                                } else {
+                                    ref = CellRef.parse(reference);
+                                    if (inferRow) rowNumber = ref.row();
+                                    inferRow = false;
+                                }
+                                XlsxReader.checkCell(sheet, rowNumber, ref, seenColumns);
+                                column = ref.column();
+                            } catch (IllegalArgumentException ex) {
+                                throw new IOException("Invalid cell '" + reference + "' in sheet " + sheet, ex);
+                            }
                             nextColumn = column + 1;
                             formula = null;
                             text = null;
                             inline = null;
                         }
-                        case "is" -> inInline = true;
+                        case "is" -> inline = inlineText(reader);
                         case "f" -> formula = reader.getElementText();
                         case "v" -> text = reader.getElementText();
-                        case "t" -> {
-                            if (inInline) inline = XmlSupport.decodeCellText(reader.getElementText());
-                        }
                         default -> {
                         }
                     }
                 } else if (event == XMLStreamConstants.END_ELEMENT) {
                     switch (reader.getLocalName()) {
-                        case "is" -> inInline = false;
+                        case "sheetData" -> { return; }
                         case "c" -> {
                             if (inCell) {
                                 columns.add(column);
-                                values.add(cellValue(type, text, inline));
+                                Object value = "inlineStr".equals(type) ? inline
+                                        : XlsxReader.decodeValue(type, text, sharedStrings, numberMode, new CellRef(rowNumber, column));
+                                if (formula != null && (type.isEmpty() || "n".equals(type)) && value instanceof String) {
+                                    value = null;
+                                }
+                                values.add(visible(value));
                                 formulas.add(formula);
                             }
                             inCell = false;
                         }
                         case "row" -> {
+                            if (!inData) continue;
+                            XlsxReader.checkRow(sheet, rowNumber, seenRows);
                             if (!consumer.accept(snapshot(rowNumber, columns, values, formulas))) return;
                         }
                         default -> {
@@ -232,27 +267,28 @@ public final class StreamingExcelReader implements AutoCloseable {
         }
     }
 
-    private Object cellValue(String type, String text, String inline) throws IOException {
-        if ("inlineStr".equals(type)) return inline;
-        if (text == null || text.isBlank()) return null;
-        String raw = text.strip();
-        return switch (type) {
-            case "s" -> {
-                int index = parseInt(raw);
-                if (index < 0 || index >= sharedStrings.size()) {
-                    throw new IOException("Invalid shared string index " + raw);
+    private static String inlineText(XMLStreamReader reader) throws XMLStreamException {
+        var runs = new StringBuilder();
+        String plain = null;
+        boolean run = false;
+        int depth = 0;
+        while (reader.hasNext()) {
+            int event = reader.next();
+            if (event == XMLStreamConstants.START_ELEMENT) {
+                String tag = reader.getLocalName();
+                if (depth == 0) run = "r".equals(tag);
+                if ("t".equals(tag) && (depth == 0 || depth == 1 && run)) {
+                    String text = XmlSupport.decodeCellText(reader.getElementText());
+                    if (depth == 0) plain = text;
+                    else runs.append(text);
+                } else {
+                    depth++;
                 }
-                yield sharedStrings.get(index);
+            } else if (event == XMLStreamConstants.END_ELEMENT && --depth < 0) {
+                break;
             }
-            case "str" -> XmlSupport.decodeCellText(raw);
-            case "b" -> {
-                if ("1".equals(raw) || "true".equalsIgnoreCase(raw)) yield true;
-                if ("0".equals(raw) || "false".equalsIgnoreCase(raw)) yield false;
-                throw new IOException("Invalid boolean value " + raw);
-            }
-            case "e", "d" -> raw;
-            default -> visible(XlsxReader.parseNumber(raw, numberMode));
-        };
+        }
+        return plain != null ? plain : runs.toString();
     }
 
     private static Object visible(Object parsed) {
@@ -281,54 +317,7 @@ public final class StreamingExcelReader implements AutoCloseable {
         return factory;
     }
 
-    private static Element xml(ZipFile zip, String name) throws IOException {
-        ZipEntry entry = zip.getEntry(name);
-        if (entry == null) return null;
-        try (InputStream input = zip.getInputStream(entry)) {
-            return XmlSupport.parse(input, true);
-        }
-    }
-
-    private static List<String> sharedStrings(ZipFile zip, String name) throws IOException {
-        ZipEntry entry = zip.getEntry(name);
-        if (entry == null) return List.of();
-        try (InputStream input = zip.getInputStream(entry)) {
-            return sharedStrings(input);
-        }
-    }
-
-    private static List<String> sharedStrings(InputStream input) throws IOException {
-        Element root = XmlSupport.parse(input, true);
-        var values = new ArrayList<String>();
-        for (Element item : XmlSupport.children(root, "si")) values.add(XmlSupport.cellText(item));
-        return values;
-    }
-
-    private record Links(Map<String, String> targets) {
-        String strings() {
-            return targets.getOrDefault("sharedStrings", "xl/sharedStrings.xml");
-        }
-    }
-
-    private static Links relationships(Element root) throws IOException {
-        Map<String, String> targets = new LinkedHashMap<>();
-        targets.put("sharedStrings", "xl/sharedStrings.xml");
-        if (root == null) return new Links(targets);
-        for (Element relationship : XmlSupport.children(root, "Relationship")) {
-            if ("External".equalsIgnoreCase(XmlSupport.attr(relationship, "TargetMode"))) continue;
-            String target = XmlSupport.attr(relationship, "Target");
-            if (target.isBlank()) continue;
-            String path = normalize(target);
-            String id = XmlSupport.attr(relationship, "Id");
-            if (targets.putIfAbsent(id, path) != null) {
-                throw new IOException("Invalid xlsx file: duplicate workbook relationship " + id);
-            }
-            if (XmlSupport.attr(relationship, "Type").endsWith("/sharedStrings")) targets.put("sharedStrings", path);
-        }
-        return new Links(targets);
-    }
-
-    private static Map<String, String> sheets(Element workbook, Links links) throws IOException {
+    private static Map<String, String> sheets(Element workbook, XlsxReader.Relationships links) throws IOException {
         if (workbook == null) throw new IOException("Invalid xlsx file: missing xl/workbook.xml");
         Element container = XmlSupport.child(workbook, "sheets");
         if (container == null) throw new IOException("Invalid xlsx file: missing workbook sheets");
@@ -345,20 +334,9 @@ public final class StreamingExcelReader implements AutoCloseable {
         return names;
     }
 
-    private static String normalize(String target) {
-        String path = target.startsWith("/") ? target.substring(1) : target.startsWith("xl/") ? target : "xl/" + target;
-        return Path.of(path).normalize().toString().replace('\\', '/');
-    }
-
     private static String attribute(XMLStreamReader reader, String name) {
         String value = reader.getAttributeValue(null, name);
         return value == null ? "" : value;
-    }
-
-    private static int attributeInt(XMLStreamReader reader, String name, int fallback) {
-        String value = attribute(reader, name);
-        if (value.isEmpty()) return fallback;
-        return parseInt(value);
     }
 
     private static int parseInt(String value) {

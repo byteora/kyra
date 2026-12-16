@@ -8,4 +8,11 @@ public record WhereDefinition(
         Integer limit,
         Integer offset
 ) {
+    public WhereDefinition {
+        orders = List.copyOf(orders);
+    }
+
+    public boolean isUnrestricted() {
+        return condition == null || ConditionNodes.truth(condition) == ConditionNodes.Truth.TRUE;
+    }
 }

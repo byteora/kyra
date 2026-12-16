@@ -38,6 +38,7 @@ public final class StreamingReportStress {
             long written = System.nanoTime();
             verifyReport(output);
             long verified = System.nanoTime();
+            verifyPublicReader(output);
             System.out.printf(Locale.ROOT,
                     "Verified %,d rows (1 header + %,d data), D%d=%s; %,d bytes, max heap %,d bytes, write %.3fs, verify %.3fs%n",
                     LAST_ROW, DATA_ROWS, LAST_ROW, BigDecimal.valueOf(2L * DATA_ROWS, 2),
@@ -46,6 +47,25 @@ public final class StreamingReportStress {
         } finally {
             Files.deleteIfExists(output);
         }
+    }
+
+    private static void verifyPublicReader(Path output) throws IOException {
+        int[] visited = {0};
+        try (var reader = KyraExcel.readRows(output)) {
+            reader.rows("Report", row -> {
+                if (row.row() != ++visited[0] || row.size() != 4) throw new AssertionError("Bad row " + row.row());
+                if (row.row() > 1 && ((Number) row.value(1)).longValue() != row.row() - 1L) {
+                    throw new AssertionError("Unexpected id at row " + row.row());
+                }
+                if (row.row() == LAST_ROW && (!"item-1000000".equals(row.value(2))
+                        || ((Number) row.value(4)).doubleValue() != 20_000d)) {
+                    throw new AssertionError("Incorrect final data row");
+                }
+                return true;
+            });
+        }
+        if (visited[0] != LAST_ROW) throw new AssertionError("Missing rows: " + visited[0]);
+        System.out.printf(Locale.ROOT, "Verified KyraExcel.readRows: %,d rows%n", visited[0]);
     }
 
     private static void verifyLocalXmlInput(Path output) throws IOException {

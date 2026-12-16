@@ -366,7 +366,45 @@ class WorkbookImportTest {
         return KyraExcel.read(new ByteArrayInputStream(output.toByteArray()));
     }
 
+    @Test
+    void streamAndWorkbookAgreeOnSparseRichTextAndStringCaches(@TempDir Path dir) throws IOException {
+        byte[] data = workbookBytes("", DATA, """
+                <sheetData><row><c t="str"><v>  padded  </v></c>
+                  <c r="B7" t="inlineStr"><is><r><t>North</t></r><r><t>East</t></r><rPh><t>ignored</t></rPh></is></c>
+                  <c t="s"><v>0</v></c></row></sheetData>""");
+        Path path = Files.write(dir.resolve("sparse.xlsx"), data);
+        var sheet = KyraExcel.open(path).sheet("Data");
+        assertEquals("NorthEast", sheet.cell("B7").value());
+        for (boolean file : List.of(true, false)) {
+            try (var reader = file ? KyraExcel.readRows(path) : KyraExcel.readRows(new ByteArrayInputStream(data))) {
+                var rows = new ArrayList<ExcelStreamRow>();
+                reader.rows("Data", rows::add);
+                assertEquals(1, rows.size());
+                var row = rows.getFirst();
+                assertEquals(7, row.row());
+                for (int col = 1; col <= 3; col++) {
+                    assertEquals(sheet.cell(CellRef.toReference(7, col)).value(), row.value(col));
+                }
+            }
+        }
+    }
+
+    @Test
+    void streamingRejectsConflictingCoordinates() throws IOException {
+        for (String rows : List.of("<row r='1'><c r='A2'/></row>", "<row><c r='A1'/><c r='A1'/></row>",
+                "<row r='1'/><row r='1'/>", "<row r='0'/>")) {
+            var data = workbookBytes("", DATA, "<sheetData>" + rows + "</sheetData>");
+            try (var reader = KyraExcel.readRows(new ByteArrayInputStream(data))) {
+                assertThrows(IOException.class, () -> reader.rows("Data", row -> true));
+            }
+        }
+    }
+
     private static ExcelWorkbook read(String properties, String sheets, String worksheet) throws IOException {
+        return KyraExcel.read(new ByteArrayInputStream(workbookBytes(properties, sheets, worksheet)));
+    }
+
+    private static byte[] workbookBytes(String properties, String sheets, String worksheet) throws IOException {
         var output = new ByteArrayOutputStream();
         try (var zip = new ZipOutputStream(output)) {
             part(zip, "xl/workbook.xml", """
@@ -393,7 +431,7 @@ class WorkbookImportTest {
                 part(zip, "xl/worksheets/sheet" + i + ".xml", "<worksheet><sheetData/></worksheet>");
             }
         }
-        return KyraExcel.read(new ByteArrayInputStream(output.toByteArray()));
+        return output.toByteArray();
     }
 
     private static void part(ZipOutputStream zip, String name, String xml) throws IOException {

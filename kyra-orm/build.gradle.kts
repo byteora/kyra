@@ -12,7 +12,7 @@ dependencies {
 }
 
 tasks.test {
-    systemProperty("org.slf4j.simpleLogger.log.org.byteora.kyra.orm.runtime.jdbc.DefaultSqlExecutor", "debug")
+    systemProperty("org.slf4j.simpleLogger.log.org.byteora.kyra.orm.runtime.jdbc.JdbcSqlLog", "debug")
 }
 
 tasks.compileTestJava {

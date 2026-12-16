@@ -13,9 +13,18 @@ public record SqlRequest(String sql, Object[] args) {
         return args.clone();
     }
 
-    /** Binding view. The caller must not retain or modify the array. */
+    /** @deprecated Use {@link #arg(int)} for allocation-free reads or {@link #args()} for a copy. */
+    @Deprecated(since = "1.3.0")
     public Object[] argsView() {
-        return args;
+        return args();
+    }
+
+    public int argCount() {
+        return args.length;
+    }
+
+    public Object arg(int index) {
+        return args[index];
     }
 
     public SqlRequest withSql(String sql) {

@@ -26,6 +26,8 @@ dependencies {
 }
 
 tasks.withType<JavaCompile>().configureEach {
+    inputs.files(fileTree("src/main/resources/mapper") { include("**/*.xml") })
+        .withPropertyName("kyraMapperXml").withPathSensitivity(PathSensitivity.RELATIVE)
     options.compilerArgs.add("-Akyra.mapper=${project.projectDir}/src/main/resources/mapper")
 }
 

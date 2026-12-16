@@ -2,6 +2,7 @@ package org.byteora.kyra.orm.mapper;
 
 import org.byteora.kyra.core.annotation.Reflect;
 import org.byteora.kyra.orm.query.Column;
+import org.byteora.kyra.orm.query.Conditions;
 import org.byteora.kyra.orm.query.Table;
 import org.byteora.kyra.orm.query.UpdateWrapper;
 import org.byteora.kyra.orm.query.WhereWrapper;
@@ -70,6 +71,18 @@ class WriteGuardTest {
         assertEquals("insert", seen.get().getStatementId());
         assertEquals(3, executor.batches);
 
+        var all = table.id.notIn(List.of());
+        var none = table.id.in(List.of());
+        var one = table.id.eq(1L);
+        assertThrows(SqlExecutorException.class, () -> mapper.delete(Wrapper.where().where(all)));
+        assertThrows(SqlExecutorException.class, () -> mapper.delete(Wrapper.where().where(Conditions.not(none))));
+        assertThrows(SqlExecutorException.class, () -> mapper.update(Wrapper.update().set(table.name, "x")
+                .where(Conditions.or(one, Conditions.group(all)))));
+        assertThrows(SqlExecutorException.class, () -> mapper.delete(Wrapper.where()
+                .where(p -> p.condition(one).or(n -> n.notIn(table.id, List.of())))));
+        assertEquals(0, mapper.delete(Wrapper.where().where(none)));
+        assertEquals(1, mapper.update(Wrapper.update().set(table.name, "x").where(one, all)));
+        assertEquals(5, mapper.count(Wrapper.where().where(all)));
         assertEquals(1, mapper.deleteById(1L));
         assertEquals(SqlCommandType.DELETE, seen.get().getCommandType());
         assertEquals("deleteById", seen.get().getStatementId());

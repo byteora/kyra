@@ -23,6 +23,7 @@ public final class DefaultCountQueryRewriter implements CountQueryRewriter {
         return rewriteRaw(sql, args, context, null);
     }
 
+    @Override
     public SqlRequest rewriteRaw(String sql, Object[] args, RenderContext context,
                                  ToIntFunction<String> projectionWidth) {
         // Raw callers historically did not need a render context.

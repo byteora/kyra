@@ -10,7 +10,7 @@ import java.sql.Statement;
 
 /** DEBUG samples only values actually bound to JDBC. Never calls application converters. */
 final class JdbcSqlLog {
-    private static final Logger LOGGER = LoggerFactory.getLogger(DefaultSqlExecutor.class);
+    private static final Logger LOGGER = LoggerFactory.getLogger(JdbcSqlLog.class);
     private static final int MAX_ROWS = 3;
     private static final int MAX_PARAMS = 64;
     private static final int MAX_CHARS = 4096;

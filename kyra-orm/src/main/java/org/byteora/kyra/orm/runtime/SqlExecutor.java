@@ -109,6 +109,11 @@ public interface SqlExecutor {
 
     SqlGenerator getSqlGenerator();
 
+    /** Optional metadata capability for wildcard projections. Zero means unknown. */
+    default int projectionWidth(String sql) {
+        return 0;
+    }
+
     /**
      * Applies configured interceptors and returns the final SQL request.
      *

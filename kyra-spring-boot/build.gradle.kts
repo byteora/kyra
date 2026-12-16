@@ -24,6 +24,8 @@ dependencies {
 }
 
 tasks.compileTestJava {
+    inputs.files(fileTree("src/test/resources/mapper") { include("**/*.xml") })
+        .withPropertyName("kyraMapperXml").withPathSensitivity(PathSensitivity.RELATIVE)
     doFirst {
         mkdir(layout.projectDirectory.dir("src/test/resources/mapper"))
     }

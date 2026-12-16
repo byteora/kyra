@@ -53,6 +53,7 @@ import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 import javax.tools.JavaFileObject;
+import javax.tools.StandardLocation;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Writer;
@@ -114,6 +115,7 @@ public class KyraOrmProcessor extends AbstractProcessor {
     private final Set<String> generatedReflectors = new HashSet<>();
     private final Set<String> generatedMeta = new HashSet<>();
     private final Set<String> generatedMappers = new HashSet<>();
+    private final Map<String, TypeElement> mapperFactories = new java.util.TreeMap<>();
     private final Map<String, Boolean> mapperCapabilityPresenceCache = new LinkedHashMap<>();
     private final Map<String, List<TypeElement>> mapperCapabilityTypesCache = new LinkedHashMap<>();
     private final Set<String> expandedAutoReflectTypes = new HashSet<>();
@@ -276,6 +278,7 @@ public class KyraOrmProcessor extends AbstractProcessor {
         if (roundEnv.processingOver()) {
             persistScanSpecsIfNeeded();
             persistGeneratedSupportIndexIfNeeded();
+            if (!roundEnv.errorRaised()) writeMapperServices();
         }
         if (debugEnabled && roundEnv.processingOver() && debugStartNanos != 0L) {
             printDebugSummary();
@@ -540,6 +543,7 @@ public class KyraOrmProcessor extends AbstractProcessor {
     private boolean shouldCollectScannedType(TypeElement typeElement) {
         return typeElement.getEnclosingElement().getKind() == ElementKind.PACKAGE
                 && !isGeneratedType(typeElement)
+                && !hasAnnotation(typeElement, "org.byteora.kyra.orm.mapper.MapperBinding")
                 && !hasAnnotation(typeElement, "lombok.Generated");
     }
 
@@ -846,6 +850,7 @@ public class KyraOrmProcessor extends AbstractProcessor {
     private void writeMapperImpl(TypeElement mapperType, MapperXmlDefinition xmlDefinition) throws IOException {
         String qualifiedName = mapperImplTypeName(mapperType);
         List<MapperMethodSpec> mapperMethods = mapperMethods(mapperType, xmlDefinition);
+        var delegates = mapperCapabilityDelegates(mapperType, mapperMethods);
         writeClassFile(
                 qualifiedName,
                 mapperType,
@@ -853,9 +858,43 @@ public class KyraOrmProcessor extends AbstractProcessor {
                         qualifiedName,
                         mapperType,
                         mapperMethods,
-                        mapperCapabilityDelegates(mapperType, mapperMethods)
+                        delegates
                 )
         );
+        var entity = delegates.stream()
+                .filter(d -> d.interfaceErasedTypeLiteral().equals("org.byteora.kyra.orm.mapper.BaseMapper"))
+                .map(MapperCapabilityDelegateSpec::typeName).filter(java.util.Objects::nonNull)
+                .findFirst().orElse(null);
+        String factory = qualifiedName + "Factory";
+        String pkg = packageNameOf(mapperType);
+        String source = (pkg.isEmpty() ? "" : "package " + pkg + ";\n") + """
+                @org.byteora.kyra.orm.mapper.MapperBinding(mapper = %1$s.class, implementation = %2$s.class)
+                public final class %3$s implements org.byteora.kyra.orm.mapper.MapperFactory {
+                    public Class<?> mapperType() { return %1$s.class; }
+                    public Class<?> implementationType() { return %2$s.class; }
+                    public Object create(org.byteora.kyra.orm.runtime.SqlExecutor executor) {
+                        return new %2$s(executor);
+                    }
+                    %4$s
+                }
+                """.formatted(mapperType.getQualifiedName(), qualifiedName, factory.substring(factory.lastIndexOf('.') + 1),
+                entity == null ? "" : "public Class<?> entityType() { return " + entity + ".class; }");
+        writeSourceFile(factory, mapperType, source);
+        mapperFactories.put(factory, mapperType);
+    }
+
+    private void writeMapperServices() {
+        if (mapperFactories.isEmpty() && scanSpecs.isEmpty()) return;
+        String path = "META-INF/services/org.byteora.kyra.orm.mapper.MapperFactory";
+        try {
+            var resource = filer.createResource(StandardLocation.CLASS_OUTPUT, "", path,
+                    mapperFactories.values().toArray(Element[]::new));
+            try (Writer out = resource.openWriter()) {
+                for (String factory : mapperFactories.keySet()) out.write(factory + "\n");
+            }
+        } catch (IOException ex) {
+            messager.printMessage(Diagnostic.Kind.ERROR, "Cannot write mapper factory index: " + ex.getMessage());
+        }
     }
 
     private void writeSourceFile(String qualifiedName, Element originatingElement, String source) throws IOException {

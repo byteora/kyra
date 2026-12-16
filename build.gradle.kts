@@ -5,10 +5,11 @@ plugins {
 }
 
 group = "org.byteora"
-version = "1.2.0"
+version = "1.3.0"
 
 allprojects {
     description = when (name) {
+        "kyra-bom" -> "Kyra runtime and annotation processor version alignment"
         "kyra-core" -> "Kyra reflector core runtime"
         "kyra-processor-core" -> "Kyra annotation processor shared code generation support"
         "kyra-processor" -> "Kyra reflector annotation processor"

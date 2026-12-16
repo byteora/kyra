@@ -2,7 +2,7 @@ package org.byteora.kyra.json;
 
 import org.byteora.kyra.core.EnumSupport;
 import org.byteora.kyra.core.runtime.AnnotationMeta;
-import org.byteora.kyra.core.runtime.ClassInfo;
+import org.byteora.kyra.core.runtime.internal.ReflectorPlan;
 import org.byteora.kyra.core.runtime.FieldInfo;
 import org.byteora.kyra.core.runtime.ParameterInfo;
 import org.byteora.kyra.core.runtime.Reflector;
@@ -113,8 +113,8 @@ final class JsonMetadata {
      * otherwise ran on every serialize/deserialize.
      */
     private ClassPlan buildClassPlan(Class<?> rawType, Reflector<Object> reflector) {
-        String[] fields = reflector.getFields();
-        int count = fields.length;
+        var metadata = ReflectorPlan.resolve(rawType, reflector);
+        int count = metadata.size();
         Type[] fieldTypes = new Type[count];
         Class<?>[] fieldRawTypes = new Class<?>[count];
         String[] jsonNames = new String[count];
@@ -125,17 +125,15 @@ final class JsonMetadata {
         Map<String, Integer> plainByName = new HashMap<>();
         Map<String, Integer> allByName = new HashMap<>();
         boolean hasFlatten = false;
-        ClassInfo classInfo = reflector.getClassInfo();
-        ParameterInfo[] params = classInfo == null || classInfo.params() == null
-                ? Reflector.NO_PARAMS
-                : classInfo.params();
+        ParameterInfo[] params = metadata.parameters();
         for (int i = 0; i < count; i++) {
-            FieldInfo fieldInfo = reflector.getField(i);
-            Type fieldType = fieldInfo == null ? Object.class : Types.declaredType(fieldInfo.type(), rawType, fields[i]);
+            String name = metadata.name(i);
+            FieldInfo fieldInfo = metadata.field(i);
+            Type fieldType = fieldInfo == null ? Object.class : Types.declaredType(fieldInfo.type(), rawType, name);
             fieldTypes[i] = fieldType;
             fieldRawTypes[i] = Types.rawType(fieldType);
             String alias = fieldInfo == null ? null : fieldInfo.alias();
-            jsonNames[i] = alias == null || alias.isBlank() ? fields[i] : alias;
+            jsonNames[i] = alias == null || alias.isBlank() ? name : alias;
             encodedNames[i] = new SerializedString(jsonNames[i]);
             String flattenPrefix = flattenPrefix(fieldInfo);
             flattenPrefixes[i] = flattenPrefix;
@@ -143,10 +141,10 @@ final class JsonMetadata {
             if (scalarKinds[i] == KIND_ENUM) {
                 enumConstantNames[i] = encodeEnumConstants(fieldRawTypes[i]);
             }
-            bindName(allByName, fields[i], i, rawType);
+            bindName(allByName, name, i, rawType);
             bindName(allByName, jsonNames[i], i, rawType);
             if (flattenPrefix == null) {
-                plainByName.put(fields[i], i);
+                plainByName.put(name, i);
                 plainByName.put(jsonNames[i], i);
             } else {
                 hasFlatten = true;

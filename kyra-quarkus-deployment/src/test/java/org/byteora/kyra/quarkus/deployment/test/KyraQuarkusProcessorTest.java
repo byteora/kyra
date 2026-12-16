@@ -17,6 +17,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KyraQuarkusProcessorTest {
     @Test
+    void generatedBindingsWorkWithoutEnumeratingMapperClasses() throws Exception {
+        var processor = new KyraQuarkusProcessor();
+        var factory = org.byteora.kyra.orm.mapper.MapperRegistry.load().factory(TestUserMapper.class);
+        var index = indexOf(factory.getClass());
+        assertEquals(Set.of(factory.implementationType().getName()),
+                processor.findMapperImplementations(index, Set.of(TestUserMapper.class.getPackageName())));
+        assertTrue(processor.findMapperImplementations(index, Set.of("other")).isEmpty());
+    }
+
+    @Test
     void shouldDiscoverGeneratedMapperImplementation() throws Exception {
         KyraQuarkusProcessor processor = new KyraQuarkusProcessor();
         IndexView index = indexOf(

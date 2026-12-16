@@ -242,10 +242,24 @@ public class KyraAutoConfigurationTest {
     }
 
     @Test
+    void mapperFactoriesAreNotEntitiesWhenScannedPackagesOverlap() throws Exception {
+        var factory = org.byteora.kyra.orm.mapper.MapperRegistry.load().factory(TestUserMapper.class);
+        try (var stream = TestUserMapper.class.getResourceAsStream("/gen/kyra-generated.idx")) {
+            org.junit.jupiter.api.Assertions.assertNotNull(stream);
+            var index = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(index.contains("TABLE|" + TestUser.class.getName() + "|"));
+            org.junit.jupiter.api.Assertions.assertFalse(index.contains("|" + factory.getClass().getName() + "|"));
+        }
+    }
+
+    @Test
     void shouldRegisterMapperBeansIntoSpringContainer() {
         contextRunner
                 .withUserConfiguration(DataSourceConfig.class, TestMapperKyraConfig.class)
                 .run(context -> {
+                    var definition = context.getBeanFactory().getBeanDefinition(TestUserMapper.class.getName());
+                    var indexed = assertInstanceOf(org.springframework.beans.factory.support.RootBeanDefinition.class, definition);
+                    org.junit.jupiter.api.Assertions.assertNotNull(indexed.getInstanceSupplier());
                     DataSource dataSource = context.getBean(DataSource.class);
                     try (var connection = dataSource.getConnection();
                          var statement = connection.createStatement()) {
