@@ -1,12 +1,14 @@
 # Kyra changes
 
-## Unreleased
+## 1.3.1
 
 - JDBC row mapping requires an exact, case-sensitive column label for `@Alias` fields, with no
   fallback. Other fields prefer exact names, then case-insensitive names, then snake_case.
   Ties use the first column in the result set, even if it is null.
 - Disabled `in` and `notIn` predicates now skip collection access, so `in(ids != null, column, ids)`
   safely omits the condition when `ids` is null.
+- Spring Boot registers generated mappers through their `SqlExecutor` constructor. This lets
+  Spring AOT and GraalVM native images process them.
 
 ## 1.3.0
 

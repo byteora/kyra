@@ -68,7 +68,7 @@
 后续示例里的 `$latest` 指相同的 Kyra 版本；也可直接使用带版本的依赖坐标。
 
 ```kotlin
-val latest = "1.3.0"
+val latest = "1.3.1"
 dependencies {
     implementation(platform("org.byteora:kyra-bom:$latest"))
     annotationProcessor(platform("org.byteora:kyra-bom:$latest"))

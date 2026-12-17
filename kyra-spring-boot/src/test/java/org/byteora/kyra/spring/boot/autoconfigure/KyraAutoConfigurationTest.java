@@ -14,10 +14,17 @@ import org.byteora.kyra.spring.boot.autoconfigure.mapper.TestMapperKyraConfig;
 import org.byteora.kyra.spring.boot.autoconfigure.mapper.TestUserMapper;
 import org.byteora.kyra.spring.boot.SpringTransactionSqlExecutor;
 import org.junit.jupiter.api.Test;
+import org.springframework.aot.generate.ClassNameGenerator;
+import org.springframework.aot.generate.DefaultGenerationContext;
+import org.springframework.aot.generate.InMemoryGeneratedFiles;
+import org.springframework.beans.factory.config.RuntimeBeanReference;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.aot.ApplicationContextAotGenerator;
+import org.springframework.javapoet.ClassName;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -257,9 +264,11 @@ public class KyraAutoConfigurationTest {
         contextRunner
                 .withUserConfiguration(DataSourceConfig.class, TestMapperKyraConfig.class)
                 .run(context -> {
-                    var definition = context.getBeanFactory().getBeanDefinition(TestUserMapper.class.getName());
-                    var indexed = assertInstanceOf(org.springframework.beans.factory.support.RootBeanDefinition.class, definition);
-                    org.junit.jupiter.api.Assertions.assertNotNull(indexed.getInstanceSupplier());
+                    var definition = assertInstanceOf(org.springframework.beans.factory.support.RootBeanDefinition.class,
+                            context.getBeanFactory().getMergedBeanDefinition(TestUserMapper.class.getName()));
+                    assertNull(definition.getInstanceSupplier());
+                    var argument = definition.getConstructorArgumentValues().getIndexedArgumentValue(0, null);
+                    assertEquals("sqlExecutor", assertInstanceOf(RuntimeBeanReference.class, argument.getValue()).getBeanName());
                     DataSource dataSource = context.getBean(DataSource.class);
                     try (var connection = dataSource.getConnection();
                          var statement = connection.createStatement()) {
@@ -273,6 +282,19 @@ public class KyraAutoConfigurationTest {
 
                     assertEquals("spring-user", user.getName());
                 });
+    }
+
+    @Test
+    void indexedMapperDefinitionsAreAheadOfTimeCompatible() {
+        var context = new AnnotationConfigApplicationContext();
+        context.register(KyraAutoConfiguration.class, DataSourceConfig.class, TestMapperKyraConfig.class);
+        var generation = new DefaultGenerationContext(
+                new ClassNameGenerator(ClassName.get(KyraAutoConfiguration.class)), new InMemoryGeneratedFiles());
+        try {
+            new ApplicationContextAotGenerator().processAheadOfTime(context, generation);
+        } finally {
+            context.close();
+        }
     }
 
     @Test

@@ -68,7 +68,7 @@ Starting with 1.3.0, import the BOM on both the runtime and annotation processor
 `$latest` below denotes the same Kyra version throughout. Explicitly versioned coordinates still work.
 
 ```kotlin
-val latest = "1.3.0"
+val latest = "1.3.1"
 dependencies {
     implementation(platform("org.byteora:kyra-bom:$latest"))
     annotationProcessor(platform("org.byteora:kyra-bom:$latest"))

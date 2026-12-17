@@ -3,7 +3,6 @@ package org.byteora.kyra.spring.boot.autoconfigure;
 import org.byteora.kyra.orm.annotation.KyraScan;
 import org.byteora.kyra.orm.mapper.MapperFactory;
 import org.byteora.kyra.orm.mapper.MapperRegistry;
-import org.byteora.kyra.orm.runtime.SqlExecutor;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -11,7 +10,6 @@ import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.beans.factory.support.BeanDefinitionBuilder;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProcessor;
-import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.context.EnvironmentAware;
 import org.springframework.context.ResourceLoaderAware;
 import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
@@ -61,16 +59,7 @@ public final class KyraMapperBeanDefinitionRegistryPostProcessor implements Bean
             String name = factory.mapperType().getName();
             if (mapperPackages.stream().noneMatch(pkg -> name.startsWith(pkg + "."))) continue;
             legacyPackages.removeIf(pkg -> name.startsWith(pkg + "."));
-            if (registry.containsBeanDefinition(name) || registry.containsBeanDefinition("scopedTarget." + name)) continue;
-            var bean = new RootBeanDefinition(factory.implementationType());
-            bean.setScope(BeanDefinition.SCOPE_PROTOTYPE);
-            if (registry instanceof ConfigurableListableBeanFactory beans) {
-                bean.setInstanceSupplier(() -> factory.create(beans.getBean("sqlExecutor", SqlExecutor.class)));
-            } else {
-                bean.getConstructorArgumentValues().addIndexedArgumentValue(0,
-                        new org.springframework.beans.factory.config.RuntimeBeanReference("sqlExecutor"));
-            }
-            registry.registerBeanDefinition(name, bean);
+            registerMapperBean(name, factory.implementationType().getName(), registry, classLoader);
         }
         // Also support older, unindexed jars sharing a package with indexed mappers.
         if (environment.getProperty("kyra.mapper.legacy-scan", Boolean.class, false)) {
@@ -83,20 +72,18 @@ public final class KyraMapperBeanDefinitionRegistryPostProcessor implements Bean
         }
         for (String mapperPackage : legacyPackages) {
             for (BeanDefinition candidate : scanner.findCandidateComponents(mapperPackage)) {
-                registerMapperBean(candidate.getBeanClassName(), registry, classLoader);
+                String mapperInterfaceName = candidate.getBeanClassName();
+                if (StringUtils.hasText(mapperInterfaceName)) {
+                    registerMapperBean(mapperInterfaceName, mapperInterfaceName + "Impl", registry, classLoader);
+                }
             }
         }
     }
 
-    private void registerMapperBean(String mapperInterfaceName, BeanDefinitionRegistry registry, ClassLoader classLoader) {
-        if (!StringUtils.hasText(mapperInterfaceName)) {
+    private void registerMapperBean(String beanName, String implClassName, BeanDefinitionRegistry registry, ClassLoader classLoader) {
+        if (!StringUtils.hasText(beanName) || !ClassUtils.isPresent(implClassName, classLoader)) {
             return;
         }
-        String implClassName = mapperInterfaceName + "Impl";
-        if (!ClassUtils.isPresent(implClassName, classLoader)) {
-            return;
-        }
-        String beanName = mapperInterfaceName;
         if (registry.containsBeanDefinition(beanName) || registry.containsBeanDefinition("scopedTarget." + beanName)) {
             return;
         }
