@@ -60,6 +60,28 @@ public class GeneratedRowMapperTypesTest {
         public Number amount;
     }
 
+    @Reflect
+    public record Operator(Long operatorId) {}
+
+    @Reflect
+    public record NamedRow(String name) {}
+
+    @Test
+    void duplicateNameColumnsKeepTheFirstValueEvenWhenNull() {
+        assertEquals(new NamedRow("first"), executor.selectOne(
+                "select 'first' as \"name\", 'second' as \"name\"", null, NamedRow.class));
+        assertEquals(new NamedRow(null), executor.selectOne(
+                "select null as \"name\", 'second' as \"name\"", null, NamedRow.class));
+    }
+
+    @Test
+    void exactOperatorIdWinsEvenWhenNullAndSkipsConversionOfOtherColumns() {
+        assertEquals(new Operator(99L), executor.selectOne(
+                "select 'invalid' as operator_id, 99 as \"operatorId\"", null, Operator.class));
+        assertEquals(new Operator(null), executor.selectOne(
+                "select cast(null as bigint) as \"operatorId\", 42 as operator_id", null, Operator.class));
+    }
+
     @Test
     void numberRetainsJdbcTypesPrecisionAndNulls() {
         var decimal = new BigDecimal("12345678901234567890.1234567890");
@@ -169,12 +191,14 @@ public class GeneratedRowMapperTypesTest {
         try {
             for (String alias : List.of("first_amount", "second_amount", "first_amount")) {
                 ReflectorRegistry.register(Replaceable.class, withAlias(original, alias));
-                assertEquals(new Replaceable(7), executor.selectOne("select 7 as " + alias, null, Replaceable.class));
+                assertEquals(new Replaceable(7), executor.selectOne("select 7 as \"" + alias + "\"", null, Replaceable.class));
+                // H2 folds unquoted labels to uppercase, which is not an exact alias match.
+                assertEquals(new Replaceable(0), executor.selectOne("select 7 as " + alias, null, Replaceable.class));
             }
         } finally {
             ReflectorRegistry.register(Replaceable.class, original);
         }
-        assertEquals(new Replaceable(0), executor.selectOne("select 7 as first_amount", null, Replaceable.class));
+        assertEquals(new Replaceable(0), executor.selectOne("select 7 as \"first_amount\"", null, Replaceable.class));
     }
 
     @SuppressWarnings("unchecked")

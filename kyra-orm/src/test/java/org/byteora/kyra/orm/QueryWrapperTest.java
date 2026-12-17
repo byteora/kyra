@@ -154,6 +154,20 @@ class QueryWrapperTest {
     }
 
     @Test
+    void disabledInAndNotInSkipNullCollections() {
+        var users = TestUserTable.USERS;
+        List<Long> ids = null;
+        var request = sqlGenerator.renderQuery(dsl.query(Object.class).selectAll().from(users)
+                .where(w -> w.in(ids != null, users.ID, ids)
+                        .eq(users.NAME, "ada")
+                        .notIn(ids != null, users.ID, ids))
+                .toDefinition(), DbType.MYSQL);
+
+        assertEquals("SELECT * FROM users WHERE name = ?", request.sql());
+        assertArrayEquals(new Object[]{"ada"}, request.args());
+    }
+
+    @Test
     void inAndNotInShouldHandleEmptyCollections() {
         TestUserTable users = TestUserTable.USERS;
 

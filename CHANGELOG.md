@@ -1,5 +1,13 @@
 # Kyra changes
 
+## Unreleased
+
+- JDBC row mapping requires an exact, case-sensitive column label for `@Alias` fields, with no
+  fallback. Other fields prefer exact names, then case-insensitive names, then snake_case.
+  Ties use the first column in the result set, even if it is null.
+- Disabled `in` and `notIn` predicates now skip collection access, so `in(ids != null, column, ids)`
+  safely omits the condition when `ids` is null.
+
 ## 1.3.0
 
 - Added `org.byteora:kyra-bom` for all ten runtime, processor and integration artifacts.

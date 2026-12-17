@@ -113,7 +113,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         Object[] constructorDefaults = buildConstructorDefaults(constructorParams, typeVariables);
 
         FieldBinding[] bindings = buildFieldBindings(metadata, constructorParams, type.isRecord(), typeVariables);
-        Map<String, FieldBinding> fieldByKey = buildFieldIndex(bindings, metadata);
+        Map<String, FieldBinding> fieldByKey = buildFieldIndex(bindings);
 
         int setterCount = countSetterSlots(bindings);
         int[] setterFieldIndex = buildSetterFieldIndex(bindings, setterCount);
@@ -201,24 +201,35 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     private ColumnPlan buildPlan(ResultSetMetaData metaData) throws SQLException {
         int columnCount = metaData.getColumnCount();
         ColumnBinding[] mapped = new ColumnBinding[columnCount];
-        int[] setterSlots = new int[columnCount];
-        String[] claimedFields = new String[mapping.fieldCount];
-        int mappedCount = 0;
-        int setterCount = 0;
+        ColumnBinding[] preferred = new ColumnBinding[mapping.fieldCount];
+        int candidateCount = 0;
 
+        // Replace only on a stronger match so ties keep the first column, even if its value is null.
         for (int columnIndex = 1; columnIndex <= columnCount; columnIndex++) {
             String columnLabel = metaData.getColumnLabel(columnIndex);
             FieldBinding binding = resolveField(columnLabel);
             if (binding == null) {
                 continue;
             }
-            String previousLabel = claimedFields[binding.fieldIndex];
-            if (previousLabel != null) {
-                throw new SqlExecutorException("Ambiguous columns '" + previousLabel + "' and '" + columnLabel
-                        + "' for field " + binding.fieldName);
+            ColumnBinding candidate = new ColumnBinding(columnIndex, columnLabel, binding);
+            mapped[candidateCount++] = candidate;
+            ColumnBinding current = preferred[binding.fieldIndex];
+            if (current == null || candidate.priority() > current.priority()) {
+                preferred[binding.fieldIndex] = candidate;
             }
-            claimedFields[binding.fieldIndex] = columnLabel;
-            mapped[mappedCount++] = new ColumnBinding(columnIndex, columnLabel, binding);
+        }
+
+        // Read only the selected columns, in JDBC column order.
+        int[] setterSlots = new int[candidateCount];
+        int mappedCount = 0;
+        int setterCount = 0;
+        for (int i = 0; i < candidateCount; i++) {
+            ColumnBinding candidate = mapped[i];
+            FieldBinding binding = candidate.field;
+            if (preferred[binding.fieldIndex] != candidate) {
+                continue;
+            }
+            mapped[mappedCount++] = candidate;
             if (binding.setterSlot >= 0) {
                 setterSlots[setterCount++] = binding.setterSlot;
             }
@@ -232,12 +243,16 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
         if (columnLabel == null) {
             return null;
         }
-        FieldBinding direct = mapping.fieldByKey.get(columnLabel);
-        if (direct != null) {
-            return direct;
+        FieldBinding binding = mapping.fieldByKey.get(columnLabel);
+        if (binding == null) {
+            String lower = columnLabel.toLowerCase(Locale.ROOT);
+            if (lower.equals(columnLabel)) return null;
+            binding = mapping.fieldByKey.get(lower);
         }
-        String lower = columnLabel.toLowerCase(Locale.ROOT);
-        return lower.equals(columnLabel) ? null : mapping.fieldByKey.get(lower);
+        if (binding != null && binding.alias != null && !columnLabel.equals(binding.alias)) {
+            return null;
+        }
+        return binding;
     }
 
     // ==================== construction ====================
@@ -274,31 +289,27 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
                     ? resolveTargetType(constructorParams[argIndex].type(), typeVariables, null)
                     : resolveTargetType(fieldInfo.type(), typeVariables, fieldName);
             int slot = (argIndex < 0 && !isRecord) ? setterSlot++ : -1;
-            bindings[i] = new FieldBinding(i, fieldName, targetType, argIndex, slot);
+            String alias = fieldInfo.alias();
+            if (alias != null && alias.isBlank()) alias = null;
+            bindings[i] = new FieldBinding(i, fieldName, alias, targetType, argIndex, slot);
         }
         return bindings;
     }
 
-    /**
-     * Build a single lookup map keyed by every supported column-label form for each field:
-     * exact field name, lowercase field name, lowercase snake_case(field name), and both exact and
-     * lowercase alias (when present). This lets {@link #resolveField(String)} succeed with at most
-     * two map lookups and no per-column string transformations at runtime.
-     */
-    private static Map<String, FieldBinding> buildFieldIndex(FieldBinding[] bindings, ReflectorPlan metadata) {
+    /** An explicit alias replaces all inferred names for that field. */
+    private static Map<String, FieldBinding> buildFieldIndex(FieldBinding[] bindings) {
         Map<String, FieldBinding> index = new HashMap<>(bindings.length * 4);
         for (FieldBinding binding : bindings) {
+            if (binding.alias != null) {
+                claim(index, binding.alias, binding);
+                // Reserve the folded key for cross-field collision checks only.
+                claim(index, binding.alias.toLowerCase(Locale.ROOT), binding);
+                continue;
+            }
             String name = binding.fieldName;
             claim(index, name, binding);
             claim(index, name.toLowerCase(Locale.ROOT), binding);
             claim(index, camelToSnake(name), binding);
-
-            FieldInfo fieldInfo = metadata.field(binding.fieldIndex);
-            String alias = fieldInfo == null ? null : fieldInfo.alias();
-            if (alias != null && !alias.isBlank()) {
-                claim(index, alias, binding);
-                claim(index, alias.toLowerCase(Locale.ROOT), binding);
-            }
         }
         return Map.copyOf(index);
     }
@@ -438,6 +449,7 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
 
     private record FieldBinding(int fieldIndex,
                                 String fieldName,
+                                String alias,
                                 Class<?> targetType,
                                 int constructorArgIndex,
                                 int setterSlot) {
@@ -446,6 +458,11 @@ public final class GeneratedRowMapper<T> implements RowMapper<T> {
     private record ColumnBinding(int columnIndex,
                                  String columnLabel,
                                  FieldBinding field) {
+        private int priority() {
+            if (field.alias != null || columnLabel.equals(field.fieldName)) return 2;
+            if (columnLabel.equalsIgnoreCase(field.fieldName)) return 1;
+            return 0;
+        }
     }
 
     private record ColumnPlan(ColumnBinding[] columns,

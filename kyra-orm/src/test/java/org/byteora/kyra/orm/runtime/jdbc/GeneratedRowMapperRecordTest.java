@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,20 +78,54 @@ public class GeneratedRowMapperRecordTest {
     }
 
     @Test
-    void oneFieldCannotBeFilledByTwoColumns() {
+    void exactFieldNameWinsRegardlessOfColumnOrder() throws Exception {
         GeneratedRowMapper<PlainUser> plain = new GeneratedRowMapper<>(
                 PlainUser.class, GeneratedReflectors.load(PlainUser.class), new TypeConverter());
-        SqlExecutorException failure = assertThrows(SqlExecutorException.class, () -> plain.mapRow(
-                resultSet(new String[]{"user_id", "userId"}, new Object[]{"42", "99"})));
-        assertTrue(failure.getMessage().contains("user_id"), failure::getMessage);
-        assertTrue(failure.getMessage().contains("userId"), failure::getMessage);
+        PlainUser user = plain.mapRow(resultSet(
+                new String[]{"user_id", "firstName", "USERID", "userId", "first_name"},
+                new Object[]{"42", "ada", "55", "99", "other"}));
+        assertEquals("99", user.getUserId());
+        assertEquals("ada", user.getFirstName());
+    }
 
-        GeneratedRowMapper<HybridUser> hybrid = new GeneratedRowMapper<>(
+    @Test
+    void caseFoldedFieldNameBeatsSnakeCase() throws Exception {
+        GeneratedRowMapper<PlainUser> mapper = new GeneratedRowMapper<>(
+                PlainUser.class, GeneratedReflectors.load(PlainUser.class), new TypeConverter());
+        PlainUser user = mapper.mapRow(resultSet(
+                new String[]{"USER_ID", "USERID", "USERID"}, new Object[]{"42", "55", "99"}));
+        assertEquals("55", user.getUserId());
+    }
+
+    @Test
+    void firstColumnWinsAmongEquallyRankedMatches() throws Exception {
+        for (String[] labels : new String[][]{{"userId", "userId"}, {"user_id", "USER_ID"}}) {
+            GeneratedRowMapper<PlainUser> mapper = new GeneratedRowMapper<>(
+                    PlainUser.class, GeneratedReflectors.load(PlainUser.class), new TypeConverter());
+            PlainUser user = mapper.mapRow(resultSet(labels, new Object[]{"42", "99"}));
+            assertEquals("42", user.getUserId());
+        }
+    }
+
+    @Test
+    void onlyTheFirstExactAliasMatches() throws Exception {
+        GeneratedRowMapper<HybridUser> mapper = new GeneratedRowMapper<>(
                 HybridUser.class, GeneratedReflectors.load(HybridUser.class), new TypeConverter());
-        failure = assertThrows(SqlExecutorException.class, () -> hybrid.mapRow(
-                resultSet(new String[]{"displayName", "display_name"}, new Object[]{"neo", "other"})));
-        assertTrue(failure.getMessage().contains("displayName"), failure::getMessage);
-        assertTrue(failure.getMessage().contains("display_name"), failure::getMessage);
+        HybridUser user = mapper.mapRow(resultSet(
+                new String[]{"displayName", "DISPLAY_NAME", "display_name", "display_name", "id"},
+                new Object[]{"field", "wrong case", "first", "second", "u1"}));
+        assertEquals("first", user.getDisplayName());
+        assertEquals("u1", user.getId());
+    }
+
+    @Test
+    void missingAliasDoesNotFallBackToFieldNameSnakeCaseOrDifferentCase() throws Exception {
+        GeneratedRowMapper<AliasedUser> mapper = new GeneratedRowMapper<>(
+                AliasedUser.class, GeneratedReflectors.load(AliasedUser.class), new TypeConverter());
+        AliasedUser user = mapper.mapRow(resultSet(
+                new String[]{"userId", "user_id", "EXTERNAL_ID", "external_id"},
+                new Object[]{"field", "snake", "upper", "lower"}));
+        assertNull(user.userId());
     }
 
     @Test
@@ -170,6 +205,9 @@ public class GeneratedRowMapperRecordTest {
     @Reflect
     public record PairRecord(String key, Long value) {
     }
+
+    @Reflect
+    public record AliasedUser(@Alias("External_ID") String userId) {}
 
     @Reflect
     public static final class HybridUser {

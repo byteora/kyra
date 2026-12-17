@@ -257,7 +257,7 @@ public final class PredicateBuilder {
     }
 
     public PredicateBuilder in(boolean include, SqlExpression expression, Collection<?> values) {
-        return add("AND", include, Conditions.in(expression, values));
+        return include ? and(Conditions.in(expression, values)) : this;
     }
 
     public <T, V> PredicateBuilder in(Column<T, V> column, Collection<? extends V> values) {
@@ -273,7 +273,7 @@ public final class PredicateBuilder {
     }
 
     public PredicateBuilder notIn(boolean include, SqlExpression expression, Collection<?> values) {
-        return add("AND", include, Conditions.notIn(expression, values));
+        return include ? and(Conditions.notIn(expression, values)) : this;
     }
 
     public <T, V> PredicateBuilder notIn(Column<T, V> column, Collection<? extends V> values) {
